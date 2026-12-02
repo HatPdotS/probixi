@@ -127,18 +127,18 @@ def refine_cell(
     # LM over rotation and cell; returns (A, hkl, indexed, rmsd, improved) or None
     kernel = select("refine_cell", True)
     if kernel is not None:
-        return kernel.refine_analytic(
-            A,
-            q,
-            hkl,
-            indexed,
+        return kernel.refine_batch(
+            [A],
+            [q],
+            [hkl],
+            [indexed],
             template,
             q_tolerance,
             iters,
             edge_tolerance,
             angle_tolerance_rad,
-            wavelength,
-        )
+            [wavelength],
+        )[0]
     dtype, out_device = A.dtype, A.device
     device = torch.device("cpu")
     wd = torch.float32
@@ -261,6 +261,50 @@ def refine_cell(
     )
 
 
+def refine_cells(
+    A: list[Tensor],
+    q: list[Tensor],
+    hkl: list[Tensor],
+    indexed: list[Tensor],
+    template: CellParams,
+    q_tolerance: float,
+    iters: int = 8,
+    edge_tolerance: float = 0.05,
+    angle_tolerance_rad: float = math.radians(3.0),
+    wavelength: Optional[list[Optional[float]]] = None,
+) -> list[Optional[tuple[Tensor, Tensor, Tensor, float, bool]]]:
+    # refine_cell of each crystal in one batch on the accelerated backend
+    if not A:
+        return []
+    wavelength = wavelength or [None] * len(A)
+    kernel = select("refine_cell", True)
+    if kernel is not None:
+        return kernel.refine_batch(
+            A,
+            q,
+            hkl,
+            indexed,
+            template,
+            q_tolerance,
+            iters,
+            edge_tolerance,
+            angle_tolerance_rad,
+            wavelength,
+        )
+    return [
+        refine_cell(
+            *crystal,
+            template,
+            q_tolerance,
+            iters,
+            edge_tolerance,
+            angle_tolerance_rad,
+            wl,
+        )
+        for *crystal, wl in zip(A, q, hkl, indexed, wavelength)
+    ]
+
+
 def _assign_hkls_padded(
     A: Tensor,
     q_pad: Tensor,
@@ -291,6 +335,10 @@ def _empty_refine_result(device, dtype) -> RefineResult:
     )
 
 
+# Most peaks per frame the Triton refinement takes before a batch falls back to torch
+_KERNEL_MAX_PEAKS = 1024
+
+
 def refine_multiframe_known_B(
     A_init_per_frame: list[Tensor],
     q_obs_per_frame: list[Tensor],
@@ -310,7 +358,10 @@ def refine_multiframe_known_B(
         max_iters > 0
         and reassign_every > 0
         and all(0 < len(a) <= 128 and a.shape[1:] == (3, 3) for a in A_init_per_frame)
-        and all(0 < len(q) <= 128 and q.shape[1:] == (3,) for q in q_obs_per_frame)
+        and all(
+            0 < len(q) <= _KERNEL_MAX_PEAKS and q.shape[1:] == (3,)
+            for q in q_obs_per_frame
+        )
         and all(
             t.is_cuda
             and t.dtype == torch.float32

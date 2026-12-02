@@ -241,6 +241,7 @@ class BlockConfig:
     enrich_alpha: float = 1e-3
     cell_calibrate: bool = True
     cell_calibrate_after: int = 200
+    accelerated_calibration: bool = True
     threads: Optional[int] = None
     quiet: bool = False
     db: bool = False
@@ -304,6 +305,7 @@ def run_block(
         peak_size_max=cfg.peak_size_max,
         cell_calibrate=cfg.cell_calibrate,
         cell_calibrate_after=cfg.cell_calibrate_after,
+        accelerated_calibration=cfg.accelerated_calibration,
     )
     if p.indexer is None:
         raise RuntimeError("multi-GPU indexing requires a cell_file")
@@ -420,6 +422,7 @@ def run_data_parallel(
     enrich_alpha: float = 1e-3,
     cell_calibrate: bool = True,
     cell_calibrate_after: int = 200,
+    accelerated_calibration: bool = True,
     threads_per_worker: Optional[int] = None,
     keep_parts: bool = False,
     quiet: bool = False,
@@ -515,6 +518,7 @@ def run_data_parallel(
         enrich_alpha=enrich_alpha,
         cell_calibrate=cell_calibrate,
         cell_calibrate_after=cell_calibrate_after,
+        accelerated_calibration=accelerated_calibration,
         threads=threads_per_worker,
         quiet=quiet,
         db=is_duckdb_path(output),
