@@ -144,11 +144,15 @@ def measure(ref, out):
     return float(ratio.max()), int((ratio > 1).sum())
 
 
+#: label -> max error as a fraction of the tolerance, for the report at the end
+MEASURED: dict = {}
+
+
 def check(ref, out, label=""):
     assert out.shape == ref.shape and out.dtype == ref.dtype and out.device == ref.device, (
         out.shape, ref.shape, out.dtype, ref.dtype, out.device, ref.device)
     worst, failed = measure(ref, out)
-    print(f"smooth_logits {label}: max {worst:.4f} of tolerance, n {ref.numel()}")
+    MEASURED[label] = max(worst, MEASURED.get(label, 0.0))
     assert failed == 0, (label, worst, failed)
     if ref.numel() <= 1 << 24 and not torch.isinf(ref).any():  # the step's own rule agrees
         res = compare(Out(ref), Out(out), STEP.compare)["smoothed"]
@@ -406,3 +410,12 @@ def test_peakfinder_scores_through_the_step():
     check(scores["posterior"], batch["posterior"][0], "PeakFinder.score_batch frame 0")
     assert batch["posterior"].shape == (2, 96, 96)
     assert float(scores["posterior"][41, 51]) > 0.5
+
+
+def test_zz_report_measured_errors():
+    # one line per kind of comparison (pytest -s): the error as a fraction of the tolerance
+    groups: dict = {}
+    for label, worst in MEASURED.items():
+        groups.setdefault(label.split(" ")[0], []).append(f"{label}={worst:.4f}")
+    for name, items in sorted(groups.items()):
+        print(f"\nMEASURED {name}: " + "; ".join(items))
