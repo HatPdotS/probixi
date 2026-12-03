@@ -67,9 +67,10 @@ class Ragged:
 
         import torch
 
-        # host to device without waiting for the stream
+        # host to device without waiting for the stream; on MPS a non-blocking copy
+        # reads its source after the temporary is freed, so there it blocks
         return torch.tensor([0, *itertools.accumulate(sizes)], dtype=torch.int64).to(
-            device, non_blocking=True
+            device, non_blocking=torch.device(device).type == "cuda"
         )
 
     def __len__(self) -> int:

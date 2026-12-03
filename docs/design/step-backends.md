@@ -406,6 +406,26 @@ Each output field gets one of four rules:
    Candidate lists are compared as sets of equivalent solutions by their
    quality (rmsd, indexed count, score), not by order or identity.
 
+A step may compare only the part of its output that later steps can use
+(`Step.compare_on`), and says so in its contract; the replay report then gives
+the items compared of all. `refine_orientations` compares the eligible
+candidates: those with at least `min_indexed` inliers in the reference's output
+or in the backend's, the ones ranking can pick. An ineligible candidate is never
+used, and with few inliers its float32 Adam trajectory can split at an hkl or
+inlier tie, so it is not compared; one that is eligible in either output is,
+so crossing the threshold in one only fails. Its loss history (all candidates)
+is compared whole. Ranking still reads every candidate's rmsd for the tie-break
+scale (the frame's largest rmsd), which this rule does not cover.
+
+Some eligible candidates are themselves unstable: on the PAL records about 20 of
+13,507 change beyond tolerance when the reference runs with q moved by one
+float32 rounding step, and the CUDA reference, the CPU reference, Triton and
+Rust each miss on a similar number, the same in their largest errors. bR has
+none. So `refine_orientations` passes candidate by candidate where the reference
+is stable (bR), and otherwise when a backend fails on no more eligible
+candidates than the reference does against itself under that nudge
+(`bench/capture/ro_stability.py`).
+
 An item that differs legitimately (a tie, an equivalent solution) is counted
 and dropped from the float comparisons downstream; the rest are compared as
 usual. The replay report gives, per step and backend: items compared, the
@@ -552,8 +572,9 @@ Phases on this branch:
     torch reference on the device. Until then it stays on `select`, because its
     host NumPy path runs for inputs on any device, which the contract does not
     allow.
-  - `pair_cc` reads its longest run on the host in both implementations (one
-    sync per call, once per merge); fixed when the step is next changed.
+  - `pair_cc` read its longest run on the host in both implementations (one
+    sync per call, once per merge); fixed with its Rust kernel (no sync, float64
+    sums on every backend).
   - Gate: the stream database of a 1000-frame bR file and a PAL file matches
     `main`'s as closely as two runs of `main` do (`bench/pure/stream_main.py`,
     `main`'s CLI with `max_lattices` 3; baselines `bench/pure/db/main_*`), and

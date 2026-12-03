@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, fields
 from typing import Optional
 
@@ -364,9 +363,11 @@ def compute_blob_stats(
 def footprint_cap(
     response_max: Tensor, scale: float, threshold: float, tolerance: float
 ) -> Tensor:
-    # tolerance x 2 pi s^2 ln(R / T), the area where a Gaussian of height R exceeds T
-    ratio = (response_max / threshold).clamp_min(1.0)
-    return tolerance * 2.0 * math.pi * scale * scale * torch.log(ratio)
+    """``tolerance x 2 pi scale^2 ln(max(R / T, 1))``, the area where a Gaussian
+    of height R exceeds T (probixi/steps/filter_blobs)."""
+    from ...steps.filter_blobs.reference import footprint_cap as cap
+
+    return cap(response_max, scale, threshold, tolerance)
 
 
 def filter_blobs(
@@ -379,26 +380,22 @@ def filter_blobs(
     threshold: Optional[float] = None,
     footprint_tolerance: float = 4.0,
 ) -> Tensor:
-    if size_min < 1:
-        raise ValueError("size_min must be >= 1")
-    if footprint_tolerance <= 0:
-        raise ValueError("footprint_tolerance must be positive")
-    cap = torch.full_like(stats.size, size_max)
-    if (
-        footprint_scale is not None
-        and threshold is not None
-        and threshold > 0
-        and stats.response_max is not None
-    ):
-        cap = torch.maximum(
-            cap.to(stats.response_max.dtype),
-            footprint_cap(
-                stats.response_max, footprint_scale, threshold, footprint_tolerance
-            ),
-        )
-    return (
-        (stats.size >= size_min)
-        & (stats.size <= cap)
-        & (stats.eccentricity <= eccentricity_max)
-        & (stats.peakedness >= peakedness_min)
+    """The keep mask of the step ``filter_blobs`` (probixi/steps/filter_blobs)
+    on ``stats``: size within [size_min, cap], eccentricity at most
+    eccentricity_max, peakedness at least peakedness_min. With
+    ``footprint_scale`` and a positive ``threshold`` the cap grows with each
+    blob's matched-filter response (``footprint_cap``); else it is size_max."""
+    from ...steps.filter_blobs import STEP, Params
+
+    params = Params(
+        size_min=size_min,
+        size_max=size_max,
+        eccentricity_max=eccentricity_max,
+        peakedness_min=peakedness_min,
+        footprint_scale=footprint_scale,
+        threshold=threshold,
+        footprint_tolerance=footprint_tolerance,
     )
+    return STEP(
+        stats.size, stats.eccentricity, stats.peakedness, stats.response_max, params
+    ).keep

@@ -1,13 +1,8 @@
-import itertools
-import math
-from functools import lru_cache
-
 import torch
 import triton
 import triton.language as tl
 import triton.language.extra.cuda.libdevice as lib
 
-from probixi.indexer.refine import CELL_ROUNDS, _cell_dofs
 
 # One program per crystal runs every Levenberg-Marquardt round, its steps and the
 # hkl reassignment between rounds in float64. A 3x3 matrix is held as a 16-vector
@@ -31,6 +26,13 @@ def pick(r, c, m00, m01, m02, m10, m11, m12, m20, m21, m22):
 @triton.jit
 def finite(v):
     return (v - v) == 0.0
+
+
+@triton.jit
+def maxnan(x, y):
+    # torch.maximum and clamp_min: NaN if either is (tl.maximum drops a NaN by default),
+    # so a crystal without inliers keeps the reference's NaN weights and takes no step
+    return tl.maximum(x, y, propagate_nan=tl.PropagateNan.ALL)
 
 
 @triton.jit
@@ -78,7 +80,7 @@ def inv3(a00, a01, a02, a10, a11, a12, a20, a21, a22):
 @triton.jit
 def rotation(x, y, z):
     # Rodrigues R = I + a K + b K^2 and the left Jacobian J = I + b K + c K^2, row-major
-    t2 = tl.maximum(x * x + y * y + z * z, 1.0e-24)
+    t2 = maxnan(x * x + y * y + z * z, 1.0e-24)
     t = lib.sqrt(t2)
     half = lib.sin(0.5 * t)
     a = lib.sin(t) / t
@@ -131,7 +133,7 @@ def basis(a, b, c, al, be, ga):
     cy = c * qy
     cz2 = c * c - cx * cx - cy * cy
     live = cz2 >= 1.0e-12
-    cz = tl.where(live, lib.sqrt(tl.maximum(cz2, 1.0e-12)), 1.0e-6)
+    cz = tl.where(live, lib.sqrt(maxnan(cz2, 1.0e-12)), 1.0e-6)
     dcy_al = -c * sa / sg
     dcy_be = c * sb * cg / sg
     dcy_ga = c * (cb - ca * cg) / (sg * sg)
@@ -273,7 +275,7 @@ def peaks(Q, HKL, SEL, row, valid):
 def khat(qx, qy, qz, bz, has_k):
     # unit scattered-beam direction of q + s0 / lambda; zero without a wavelength
     kz = qz + bz
-    norm = tl.maximum(lib.sqrt(qx * qx + qy * qy + kz * kz), 1.0e-12)
+    norm = maxnan(lib.sqrt(qx * qx + qy * qy + kz * kz), 1.0e-12)
     return (
         tl.where(has_k, qx / norm, 0.0),
         tl.where(has_k, qy / norm, 0.0),
@@ -397,7 +399,7 @@ def kernel(
     n = tl.load(SPAN + cr * 2 + 1)
     wl = tl.load(WL + cr)
     has_k = wl > 0.0
-    bz = tl.where(has_k, 1.0 / tl.maximum(wl, 1.0e-30), 0.0)
+    bz = tl.where(has_k, 1.0 / maxnan(wl, 1.0e-30), 0.0)
     pv = tl.arange(0, 16)
     pr = pv[:, None]
     pc = pv[None, :]
@@ -445,9 +447,9 @@ def kernel(
 
     # residuals across and along the beam are whitened by their initial RMS
     perp, par, _, ns = stats(Q, HKL, SEL, off, n, bz, has_k, a00, a01, a02, a10, a11, a12, a20, a21, a22, CHUNK)
-    s_par = tl.maximum(lib.sqrt(par / ns), 1.0e-9)
-    s_perp = tl.maximum(lib.sqrt(perp / ns / tl.where(has_k, 2.0, 3.0)), 1.0e-9)
-    s_perp = tl.where(has_k, tl.maximum(s_perp, s_par / 100.0), s_perp)
+    s_par = maxnan(lib.sqrt(par / ns), 1.0e-9)
+    s_perp = maxnan(lib.sqrt(perp / ns / tl.where(has_k, 2.0, 3.0)), 1.0e-9)
+    s_perp = tl.where(has_k, maxnan(s_perp, s_par / 100.0), s_perp)
     before = (perp / (s_perp * s_perp) + par / (s_par * s_par)) / (4.0 * ns)
     w_perp = 1.0 / (s_perp * s_perp)
     w_par = 1.0 / (s_par * s_par) - w_perp
@@ -542,70 +544,46 @@ def kernel(
     tl.store(OUT + cr * 3 + 2, tl.where(dead, 1.0, 0.0))
 
 
-@lru_cache(None)
-def _dofs(cols, device):
-    # TP[3 + l, t] = T[t, l], the template's free parameters over the cell's six
-    TP = torch.zeros(16, 8, dtype=torch.float64)
-    for l, col in enumerate(cols):
-        TP[3 + l, :6] = torch.tensor(col, dtype=torch.float64)
-    return TP.to(device), 3 + len(cols)
+def run_batch(A, q, hkl, sel, sizes, wavelength, TP, m, rounds, iters, q_tolerance, edge_tolerance, angle_tolerance):
+    """Refine C crystals in one launch; no host sync.
 
-
-def _to(values, dtype, device):
-    # small host lists to the device without a stream sync
-    return torch.tensor(values, dtype=dtype, pin_memory=True).to(device, non_blocking=True)
-
-
-def refine_batch(
-    A,
-    q,
-    hkl,
-    indexed,
-    template,
-    q_tolerance,
-    iters=8,
-    edge_tolerance=0.05,
-    angle_tolerance_rad=math.radians(3.0),
-    wavelength=None,
-):
-    out_dtype, device = A[0].dtype, A[0].device
-    n_c = len(A)
-    sizes = [len(t) for t in q]
-    if wavelength is None or isinstance(wavelength, (int, float)):
-        wavelength = [wavelength] * n_c
-    T = _cell_dofs(template, torch.float64, torch.device("cpu"))[0]
-    TP, m = _dofs(tuple(map(tuple, T.T.tolist())), device)
-    span = _to([[o, s] for o, s in zip(itertools.accumulate([0, *sizes[:-1]]), sizes)], torch.int64, device)
-    wl = _to([w if w is not None and w > 0 else 0.0 for w in wavelength], torch.float64, device)
-    A0 = torch.stack(list(A)).to(torch.float64)
-    qs = torch.cat(list(q)).contiguous()
-    # the kernel reassigns hkl and the selection in place, on these copies
-    hk = torch.cat(list(hkl)).to(torch.int64)
-    sel = torch.cat(list(indexed))
+    A (C, 3, 3); q (sum N, 3), hkl (sum N, 3) int64 and sel (sum N,) bool are the
+    crystals' peaks concatenated, ``sizes`` their counts (host). wavelength
+    (C,) float64, 0 for none; TP (16, 8) float64 the template's free
+    parameters (TP[3 + l, :6] = column l of T), m = 3 + their count.
+    Returns A (C, 3, 3) float64, hkl and sel (new copies) and OUT (C, 3)
+    float64 = [rmsd, improved, dead].
+    """
+    device = A.device
+    n_c = A.shape[0]
+    offsets = [0]
+    for s in sizes[:-1]:
+        offsets.append(offsets[-1] + s)
+    span = torch.tensor(list(zip(offsets, sizes)), dtype=torch.int64).reshape(n_c, 2)
+    span = span.pin_memory().to(device, non_blocking=True) if device.type == "cuda" else span.to(device)
+    A0 = A.to(torch.float64).contiguous()
+    qs = q.contiguous()
+    # the kernel reassigns hkl and the selection in place: on these copies
+    hk = hkl.to(torch.int64).clone()
+    sl = sel.clone()
     AO = torch.empty(n_c, 9, dtype=torch.float64, device=device)
     OUT = torch.empty(n_c, 3, dtype=torch.float64, device=device)
     kernel[(n_c,)](
         A0,
         qs,
         hk,
-        sel,
+        sl,
         span,
-        wl,
+        wavelength.to(device, torch.float64).contiguous(),
         TP,
         AO,
         OUT,
         float(q_tolerance),
         float(edge_tolerance),
-        float(angle_tolerance_rad),
+        float(angle_tolerance),
         M=m,
-        ROUNDS=CELL_ROUNDS,
+        ROUNDS=rounds,
         ITERS=iters,
         CHUNK=CHUNK,
     )
-    rmsd, improved, dead = OUT.T.tolist()
-    A_out = AO.view(n_c, 3, 3).to(out_dtype)
-    starts = itertools.accumulate([0, *sizes[:-1]])
-    return [
-        None if dead[c] else (A_out[c], hk[o : o + s], sel[o : o + s], rmsd[c], bool(improved[c]))
-        for c, (o, s) in enumerate(zip(starts, sizes))
-    ]
+    return AO.view(n_c, 3, 3), hk, sl, OUT
