@@ -100,7 +100,11 @@ device (MPS has no float64).
 | out | `valid` | (C,) bool | false where `B_to_cell` / `cell_to_B` raise |
 | out | `match` | (C,) bool | valid, sorted edges within tolerance, sorted angles within tolerance |
 
-Items are crystals. Reference only.
+Items are crystals. Backends: reference, Triton (CUDA), Rust (CPU), each in
+float32 and float64. The kernels invert by adjugate over determinant (the
+reference by LU), so `valid` may differ only at a determinant of zero to
+rounding; where the cell is invalid `B` is the identity and `U = A`, and the
+`cell` of a singular `A` is unspecified (nan or inf).
 
 ## 2. Pure tensor functions of the candidate stage
 

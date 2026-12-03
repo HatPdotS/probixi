@@ -15,6 +15,14 @@ The vectorised form of ``lattice.B_to_cell``, ``lattice.cell_to_B``,
   (relative) of the target's, every sorted angle within ``angle_tolerance``.
 
 Items are crystals. No host sync.
+
+Backends: the torch reference; Triton (CUDA) and Rust (CPU), each in float32
+and float64 as the reference. The kernels invert 3x3 matrices by adjugate over
+determinant where the reference factorises (LU), so ``valid`` can differ only
+where a matrix is singular to rounding (a determinant at zero, a tie). Where
+the cell is invalid (a singular ``A``, a cosine out of range, gamma of 0 or pi,
+cz^2 <= 0), ``B`` is the identity and ``U = A``; the ``cell`` of a singular
+``A`` is unspecified (nan or inf).
 """
 
 from __future__ import annotations
@@ -44,9 +52,23 @@ class Out(NamedTuple):
     match: "Tensor"
 
 
+def targets(params: Params) -> tuple:
+    """The target's edges and angles, each sorted ascending, as host floats."""
+    t = [float(x) for x in params.target]
+    return tuple(sorted(t[:3])), tuple(sorted(t[3:]))
+
+
+def constants(params: Params) -> tuple:
+    """What the kernels take of ``params``: the sorted target edges, the sorted
+    target angles, edge_tolerance and angle_tolerance (8 floats)."""
+    edges, angles = targets(params)
+    return (*edges, *angles, float(params.edge_tolerance), float(params.angle_tolerance))
+
+
 STEP = Step(
     "cell_check",
     reference="probixi.steps.cell_check.reference:cell_check",
+    backends={"triton": "probixi.steps.cell_check.triton", "rust": "probixi.steps.cell_check.rust"},
     items="crystals",
     item_args=("A",),
     compare=dict(cell=Close(), B=Close(), U=Close(), valid=Exact(), match=Exact()),

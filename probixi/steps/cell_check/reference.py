@@ -3,9 +3,17 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from . import Out, Params
+from . import Out, Params, targets
 
 F64 = torch.float64
+
+
+def _on(values: tuple, device: torch.device) -> Tensor:
+    # host floats to a float64 tensor on the device, without a host sync
+    t = torch.tensor(values, dtype=F64)
+    if device.type == "cuda":
+        return t.pin_memory().to(device, non_blocking=True)
+    return t.to(device)
 
 
 def cell_check(A: Tensor, params: Params) -> Out:
@@ -44,10 +52,10 @@ def cell_check(A: Tensor, params: Params) -> Out:
     U = A @ Binv
     valid &= (info_m == 0) & (info_b == 0)
 
-    # the match is independent of axis labelling: sorted edges and angles
-    target = torch.tensor(params.target, dtype=F64, device=A.device)
-    edges_t = torch.sort(target[:3]).values
-    angles_t = torch.sort(target[3:]).values
+    # the match is independent of axis labelling: sorted edges and angles (the
+    # target's sorted on the host)
+    edges, angles_ = targets(params)
+    edges_t, angles_t = _on(edges, A.device), _on(angles_, A.device)
     edges_o = torch.sort(cell[:, :3], dim=-1).values
     angles_o = torch.sort(cell[:, 3:], dim=-1).values
     match = (
