@@ -52,7 +52,7 @@ def _enumerate_hkls_within(
     A: Tensor, q_max: float, dtype: torch.dtype, device, centering: str | None = None
 ) -> Tensor:
     # |h_i| = |row_i(A^-1) . q| <= |row_i(A^-1)| q_max bounds the hkl box
-    row_norms = torch.linalg.vector_norm(torch.linalg.inv(A), dim=1)
+    row_norms = torch.linalg.vector_norm(torch.linalg.inv(A.detach().cpu()), dim=1)
     maxima = torch.ceil(q_max * row_norms).to(torch.long).tolist()
     return _hkl_box(tuple(maxima), centering, dtype, device)
 

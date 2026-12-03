@@ -394,7 +394,7 @@ def test_kernel_refines_frames_above_128_peaks_like_the_reference():
     dev = torch.device("cuda")
     B = torch.diag(torch.tensor([1 / 60.0, 1 / 90.0, 1 / 150.0], device=dev))
     A_list, q_list = [], []
-    for n in (300, 40):  # the large frame used to send the batch to the reference
+    for n in (3000, 300, 40):  # above 1024 and 128 peaks once sent the batch to torch
         A_true = _axis_angle_to_rotation(torch.randn(3, device=dev)) @ B
         hkl = torch.randint(-12, 13, (n, 3), device=dev).float()
         q_list.append(hkl @ A_true.T + 2e-4 * torch.randn(n, 3, device=dev))
@@ -415,6 +415,43 @@ def test_kernel_refines_frames_above_128_peaks_like_the_reference():
         assert torch.equal(o.hkl, r.hkl) and torch.equal(o.n_indexed, r.n_indexed)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_a_frame_beyond_the_kernel_goes_alone_to_the_reference(monkeypatch):
+    import probixi.indexer.refine as refine_module
+    from probixi.indexer.refine import (
+        _axis_angle_to_rotation,
+        refine_multiframe_known_B,
+    )
+    from probixi.kernels import Engine, use_engine
+
+    pytest.importorskip("triton")
+    torch.manual_seed(1)
+    dev = torch.device("cuda")
+    B = torch.diag(torch.tensor([1 / 60.0, 1 / 90.0, 1 / 150.0], device=dev))
+    A_list, q_list = [], []
+    for n in (40, 300, 60):
+        A_true = _axis_angle_to_rotation(torch.randn(3, device=dev)) @ B
+        hkl = torch.randint(-12, 13, (n, 3), device=dev).float()
+        q_list.append(hkl @ A_true.T + 2e-4 * torch.randn(n, 3, device=dev))
+        A_list.append(
+            torch.stack(
+                [
+                    _axis_angle_to_rotation(0.01 * torch.randn(3, device=dev)) @ A_true
+                    for _ in range(4)
+                ]
+            )
+        )
+    monkeypatch.setattr(refine_module, "_KERNEL_MAX_PEAKS", 100)
+    out = refine_multiframe_known_B(A_list, q_list)
+    with use_engine(Engine.ACCELERATED):
+        small = refine_multiframe_known_B([A_list[0], A_list[2]], [q_list[0], q_list[2]])
+    with use_engine(Engine.REFERENCE):
+        (large,) = refine_multiframe_known_B([A_list[1]], [q_list[1]])
+    for o, r in zip((out[0], out[2], out[1]), (*small, large)):
+        assert torch.equal(o.A, r.A) and torch.equal(o.hkl, r.hkl)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("wavelength", [None, 1.0])
 @pytest.mark.parametrize("lattice", ["hexagonal", "monoclinic", "triclinic"])
 def test_batched_cell_refinement_matches_each_crystal_refined_alone(
@@ -422,6 +459,8 @@ def test_batched_cell_refinement_matches_each_crystal_refined_alone(
 ):
     from probixi.indexer.refine import refine_cells
     from probixi.kernels import Engine, use_engine
+
+    pytest.importorskip("triton")
 
     cell = {
         "hexagonal": CellParams(62.0, 62.0, 111.0, *map(math.radians, (90, 90, 120))),
@@ -449,9 +488,12 @@ def test_batched_cell_refinement_matches_each_crystal_refined_alone(
     wavelengths = [wavelength] * len(args)
     with use_engine(Engine.REFERENCE):
         alone = refine_cells(*batch, cell, tol, wavelength=wavelengths)
-    together = refine_cells(*batch, cell, tol, wavelength=wavelengths)
+    with use_engine(Engine.ACCELERATED):
+        cuda = [[t.cuda() for t in column] for column in batch]
+        together = refine_cells(*cuda, cell, tol, wavelength=wavelengths)
     assert alone[-1] is None and together[-1] is None
     for r, o in zip(alone[:-1], together[:-1]):
+        o = [v.cpu() if isinstance(v, torch.Tensor) else v for v in o]
         torch.testing.assert_close(o[0], r[0], rtol=1e-5, atol=1e-7)
         assert torch.equal(o[1], r[1].long()) and torch.equal(o[2], r[2])
         assert o[4] == r[4]

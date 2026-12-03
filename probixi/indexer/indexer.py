@@ -997,7 +997,7 @@ class Indexer:
         try:
             cell = B_to_cell(A)
             B = cell_to_B(cell, device=A.device, dtype=A.dtype)
-            U = A @ torch.linalg.inv(B)
+            U = A @ torch.linalg.inv_ex(B)[0]  # B of a valid cell; no sync
         except Exception:
             return None
         if not self._cell_matches_target(cell):
@@ -1193,7 +1193,7 @@ class Indexer:
                     continue
                 # Removes the peaks this lattice explains and searches the rest
                 q = self.lift(result.positions, frame_index=i)
-                hkl = torch.round(q @ torch.linalg.inv(result.A).T)
+                hkl = torch.round(q @ torch.linalg.inv_ex(result.A)[0].T)
                 assigned = (hkl @ result.A.T - q).norm(dim=-1) < (
                     self.seed.peel_radius or self.q_tolerance
                 )

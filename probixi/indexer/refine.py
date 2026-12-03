@@ -125,7 +125,7 @@ def refine_cell(
     wavelength: Optional[float] = None,
 ) -> Optional[tuple[Tensor, Tensor, Tensor, float, bool]]:
     # LM over rotation and cell; returns (A, hkl, indexed, rmsd, improved) or None
-    kernel = select("refine_cell", True)
+    kernel = select("refine_cell", A.is_cuda)
     if kernel is not None:
         return kernel.refine_batch(
             [A],
@@ -277,7 +277,7 @@ def refine_cells(
     if not A:
         return []
     wavelength = wavelength or [None] * len(A)
-    kernel = select("refine_cell", True)
+    kernel = select("refine_cell", A[0].is_cuda)
     if kernel is not None:
         return kernel.refine_batch(
             A,
@@ -335,8 +335,8 @@ def _empty_refine_result(device, dtype) -> RefineResult:
     )
 
 
-# Most peaks per frame the Triton refinement takes before a batch falls back to torch
-_KERNEL_MAX_PEAKS = 1024
+# Most peaks per frame the Triton refinement takes; a frame with more is refined by torch
+_KERNEL_MAX_PEAKS = 8192
 
 
 def refine_multiframe_known_B(
@@ -354,24 +354,44 @@ def refine_multiframe_known_B(
         return []
     if len(q_obs_per_frame) != F:
         raise ValueError("A_init_per_frame and q_obs_per_frame must align")
-    supported = (
-        max_iters > 0
-        and reassign_every > 0
-        and all(0 < len(a) <= 128 and a.shape[1:] == (3, 3) for a in A_init_per_frame)
-        and all(
-            0 < len(q) <= _KERNEL_MAX_PEAKS and q.shape[1:] == (3,)
-            for q in q_obs_per_frame
-        )
+    fits = [
+        0 < len(a) <= 128
+        and a.shape[1:] == (3, 3)
+        and 0 < len(q) <= _KERNEL_MAX_PEAKS
+        and q.shape[1:] == (3,)
         and all(
             t.is_cuda
             and t.dtype == torch.float32
             and not t.requires_grad
             and t.device == A_init_per_frame[0].device
-            for t in [*A_init_per_frame, *q_obs_per_frame]
+            for t in (a, q)
         )
+        for a, q in zip(A_init_per_frame, q_obs_per_frame)
+    ]
+    batch_fits = (
+        max_iters > 0
+        and reassign_every > 0
         and (weights_per_frame is None or len(weights_per_frame) == F)
     )
-    kernel = select("refine", supported)
+    if batch_fits and any(fits) and not all(fits) and select("refine", True):
+        # One frame beyond the kernel would send the whole batch to torch: only it goes
+        out: dict[int, RefineResult] = {}
+        for side in (True, False):
+            idx = [f for f in range(F) if fits[f] == side]
+            part = refine_multiframe_known_B(
+                [A_init_per_frame[f] for f in idx],
+                [q_obs_per_frame[f] for f in idx],
+                q_tolerance=q_tolerance,
+                lr=lr,
+                max_iters=max_iters,
+                reassign_every=reassign_every,
+                weights_per_frame=None
+                if weights_per_frame is None
+                else [weights_per_frame[f] for f in idx],
+            )
+            out.update(zip(idx, part))
+        return [out[f] for f in range(F)]
+    kernel = select("refine", batch_fits and all(fits))
     if kernel is not None:
         return kernel.refine_triton(
             A_init_per_frame,

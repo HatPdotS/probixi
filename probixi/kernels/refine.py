@@ -299,7 +299,8 @@ def refine_triton(
         REASSIGN=reassign_every,
         TOL=q_tolerance,
         BLOCK=triton.next_power_of_2(N),
-        num_warps=4,
+        # a frame's peaks live in registers: 8 per thread up to 32 warps (8192 peaks)
+        num_warps=min(32, max(4, triton.next_power_of_2(N) // 256)),
         enable_fp_fusion=False,
     )
     results = []
