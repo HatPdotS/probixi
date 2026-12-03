@@ -146,20 +146,18 @@ def matched_filter_z(
     den: Optional[Tensor] = None,
     zm: Optional[Tensor] = None,
 ) -> Tensor:
-    # u = K/||K|| = outer(uhat, uhat); numerator is two 1D convs
-    u = (kernel / kernel.norm().clamp_min(1e-12)).to(z)
-    kH, kW = u.shape
-    uhat = _separable_1d(u)
-    if zm is None:
-        zb = z.view(1, 1, *z.shape) if z.ndim == 2 else z.unsqueeze(1)
-        zm = zb * mask.to(z).view(1, 1, *mask.shape)
-    num = _sep_correlate(zm, uhat, "constant")
+    # The step probixi.steps.matched_filter, (H, W) or (B, H, W). zm, once a
+    # precomputed z * mask, is accepted for the old signature and not needed.
+    from ...steps.matched_filter import STEP, Params
+
     if den is None:
+        # den = sum(u^2 m): unit variance under H0 however much of u is masked
+        u = (kernel / kernel.norm().clamp_min(1e-12)).to(z)
+        kH, kW = u.shape
         pad = (kW // 2, kW // 2, kH // 2, kH // 2)
         m = mask.to(z).view(1, 1, *mask.shape)
         den = F.conv2d(F.pad(m, pad), (u * u).view(1, 1, kH, kW)).reshape(mask.shape)
-    # den = sum(u^2 m): unit variance under H0 however much of u is masked
-    return num.reshape(z.shape) / den.clamp_min(1e-12).sqrt()
+    return STEP(z, kernel, mask, den, Params()).T
 
 
 @torch.no_grad()

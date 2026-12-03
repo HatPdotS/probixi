@@ -141,8 +141,20 @@ class Close:
             n=int(flat.numel()),
             failed=int((flat > 1).sum()),
             max_of_tol=float(flat.max()) if flat.numel() else 0.0,
-            p99_of_tol=float(flat.quantile(0.99)) if flat.numel() else 0.0,
+            p99_of_tol=_quantile(flat, 0.99) if flat.numel() else 0.0,
         )
+
+
+def _quantile(flat, q: float) -> float:
+    # torch.quantile, which refuses more than 2**24 values (a stack of frames)
+    n = flat.numel()
+    if n <= 1 << 24:
+        return float(flat.quantile(q))
+    pos = q * (n - 1)
+    lo = int(pos)
+    a = float(flat.kthvalue(lo + 1).values)
+    b = float(flat.kthvalue(min(lo + 2, n)).values) if pos > lo else a
+    return a + (pos - lo) * (b - a)
 
 
 class Exact:
