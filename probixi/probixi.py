@@ -45,6 +45,7 @@ from .io import (
 from .io.cell import median_cell
 from .io.geometry import EV_ANGSTROM
 from .kernels import Engine, use_engine
+from . import steps
 from .peakfinding import PeakFinder, PeakStream
 from .peakfinding.noise import (
     CalibrationResult,
@@ -366,6 +367,9 @@ class Probixi:
                 device=self.device,
             )
             self.indexer.frame_wavelengths = _frame_wavelengths(m)
+        # a kernel that cannot run on this device is a fallback: under
+        # PROBIXI_FALLBACK=error the run stops here, before any data is read
+        steps.check(self.device)
 
     @property
     def integration_radii(self) -> Optional[tuple[float, float, float]]:
@@ -1438,6 +1442,13 @@ class Probixi:
                 yield from item if item.ndim == 3 else (item,)
 
         def _gen() -> Iterator[FrameIndexResult]:
+            mark = steps.counters()
+            try:
+                yield from _results()
+            finally:
+                stats.steps = steps.since(mark)
+
+        def _results() -> Iterator[FrameIndexResult]:
             source = iter(frames) if recalibrate_every is None else iter(_individual())
             index = start_index
             pending_cells: Optional[list[CellParams]] = (

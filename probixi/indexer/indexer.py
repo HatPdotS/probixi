@@ -57,12 +57,17 @@ class IndexStats:
     crystals : int
         Accepted lattices over all frames; exceeds ``indexed`` once
         ``SeedConfig.max_lattices`` is above one.
+    steps : dict
+        The pipeline steps' counters over the stream: calls and items per step
+        and backend, and every fallback (:func:`probixi.steps.counters`). Set
+        when the stream ends.
     """
 
     frames: int = 0
     hits: int = 0
     indexed: int = 0
     crystals: int = 0
+    steps: dict = field(default_factory=dict)
 
     @property
     def hit_rate(self) -> float:

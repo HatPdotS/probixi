@@ -21,6 +21,7 @@ _LAZY = {
     "DataOffloader": ".io",
     "PeakOffloader": ".io",
     "DuckDBOffloader": ".io",
+    "env": "._env",
 }
 
 __all__ = list(_LAZY)

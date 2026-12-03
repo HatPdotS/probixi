@@ -53,6 +53,16 @@ def format_cell_calibration(cc) -> str:
     )
 
 
+def _backends_report(device: Optional[str]) -> None:
+    from probixi.steps import report
+
+    if device is None:
+        from probixi.probixi import auto_device
+
+        device = str(auto_device())
+    click.echo(report(device.split(":")[0]))
+
+
 def _run_multi_gpu(device_list: list, opts: dict, refine, integrate) -> None:
     from probixi.indexer import SeedConfig
     from probixi.tools.multigpu import run_data_parallel
@@ -70,6 +80,9 @@ def _run_multi_gpu(device_list: list, opts: dict, refine, integrate) -> None:
         "render_out",
         "no_refine_cell",
         "aperture",
+        "backends",
+        "fallback",
+        "backends_report",
     ):
         kw.pop(name)
     if kw["cell_file"] is None:
@@ -96,7 +109,7 @@ def _run_multi_gpu(device_list: list, opts: dict, refine, integrate) -> None:
     "-i",
     "--input",
     "list_file",
-    required=True,
+    default=None,
     type=click.Path(exists=True, dir_okay=False),
     help="CrystFEL list file of HDF5, CXI, or CBF (.cbf, .cbf.gz, .cbf.bz2) "
     "inputs, optionally as 'path //event' or 'path tag-N//'.",
@@ -105,7 +118,7 @@ def _run_multi_gpu(device_list: list, opts: dict, refine, integrate) -> None:
     "-g",
     "--geometry",
     "geometry_file",
-    required=True,
+    default=None,
     type=click.Path(exists=True, dir_okay=False),
     help="CrystFEL geometry file.",
 )
@@ -336,6 +349,30 @@ def _run_multi_gpu(device_list: list, opts: dict, refine, integrate) -> None:
     show_default=True,
     help="Accepted lattices pooled before each re-centring during the run.",
 )
+@click.option(
+    "--backends",
+    default=None,
+    help="Backends for the pipeline steps: auto (the fastest each device has), "
+    "reference (torch everywhere) or strict (auto, and every fallback is an "
+    "error), with per-step overrides such as auto,refine_orientations=reference. "
+    "Default: $PROBIXI_BACKENDS, else auto.",
+)
+@click.option(
+    "--fallback",
+    type=str,
+    default=None,
+    help="What happens when a step's work cannot run on the backend or device "
+    "its plan prefers: warn (count it and warn once) or error, with per-step "
+    "overrides such as warn,refine_orientations=error. Default: "
+    "$PROBIXI_FALLBACK, else warn.",
+)
+@click.option(
+    "--backends-report",
+    is_flag=True,
+    help="Print which backend each pipeline step would use on --device (or the "
+    "default device), and why any kernel is left out, then exit. Needs no other "
+    "option.",
+)
 def main(
     list_file: str,
     geometry_file: str,
@@ -372,6 +409,9 @@ def main(
     aperture: str,
     cell_calibrate: bool,
     cell_calibrate_after: int,
+    backends: Optional[str],
+    fallback: Optional[str],
+    backends_report: bool,
 ) -> None:
     """Find peaks, index, and integrate every frame of a CrystFEL list file.
 
@@ -380,6 +420,21 @@ def main(
     --peaks-only writes peaks without indexing.
     """
     opts = dict(locals())
+    if backends is not None or fallback is not None:
+        from probixi.steps import set_policy
+
+        try:  # exported too, so multi-GPU workers start under it
+            set_policy(backends, fallback)
+        except ValueError as e:
+            raise click.BadParameter(str(e)) from None
+    if backends_report:
+        _backends_report(device)
+        return
+    # required unless --backends-report, so checked here rather than by click
+    if list_file is None:
+        raise click.UsageError("Missing option '-i' / '--input'.")
+    if geometry_file is None:
+        raise click.UsageError("Missing option '-g' / '--geometry'.")
     if not peaks_only and not render and cell_file is None:
         raise click.UsageError(
             "a unit cell (-p/--cell) is required unless --peaks-only or --render"

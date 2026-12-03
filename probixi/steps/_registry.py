@@ -1,0 +1,12 @@
+"""Every step: its name and the module that defines it (as ``STEP``).
+
+One line per step. A function joins this list only once it is pure; impure
+code keeps calling its kernel through ``probixi.kernels.select``.
+"""
+
+STEPS = {
+    "lift": "probixi.steps.lift",
+    "project": "probixi.steps.project",
+    "refine_orientations": "probixi.steps.refine_orientations",
+    "pair_cc": "probixi.steps.pair_cc",
+}

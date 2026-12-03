@@ -139,7 +139,20 @@ def run(A, q, hkl, indexed, wavelength, params) -> Out:
 
 `accepts` sees only what the host knows without a sync: shapes, dtypes,
 devices and the host-side sizes of `Ragged` inputs. A kernel never refuses
-inside `run`; a cap it has must be stated in `accepts`.
+inside `run`.
+
+**No selection by size** (decided 2026-12-03). Only the plan, which comes from
+the policy table and the device of the inputs, decides where work runs.
+- `accepts` refuses only for what a kernel cannot be: another dtype, another
+  device, inputs that need gradients. It never refuses because there are too
+  many peaks, blobs or crystals.
+- A kernel handles every size, looping over chunks where registers or shared
+  memory run out.
+- An output whose size depends on the data is handled by `capacity`, `count`
+  and `overflow`. The driver retries on the same backend with more capacity.
+- Driver code does not move small work to the CPU for speed. That works
+  around launch-bound torch on the GPU, and the fix is a kernel.
+- Caps that exist today are defects, listed in §13 with their fix.
 
 ## 4. Data conventions
 
@@ -523,15 +536,47 @@ Phases on this branch:
 
 - **A. Framework.** `steps/` with `Step`, `Ragged`, `probixi.env`, plan,
   dispatch, policy, counters and capture. Register the functions that are
-  already pure, with the implementations they have today: forward projection,
-  orientation refinement, ambiguity correlation and CBF decode. Cell
-  refinement joins when its Triton kernel is ported, with a float64 torch
-  reference on the device. Until then it stays on `select`, because its host
-  NumPy path runs for inputs on any device, which the contract does not allow.
-  Gate: the stream database of a 1000-frame bR file and a PAL file matches
-  `main`'s as closely as two runs of `main` do, and telemetry appears in
-  `RunStats`. `bench/opt/stream_check.py` drives `BatchProbixi`, which only
-  exists on `batch-pipeline`, so `main` needs its own harness.
+  already pure, with the implementations they have today: `lift` and
+  `project` (forward projection), `refine_orientations` and `pair_cc`
+  (ambiguity correlation). Their `reference.py` modules are thin adapters
+  onto the torch code where it lives now; code moves into `steps/` when each
+  function is next changed.
+  - `refine_orientations` keeps `main`'s all-or-nothing rule (every frame of the
+    batch within 128 peaks and candidates, else the whole batch goes to the
+    reference), now as a counted, warned fallback, so that phase A can be
+    compared with `main`. The rule itself goes with A′1.
+  - CBF decode is not a step yet: its kernel raises on bad data inside the
+    call and has no torch reference with its signature. It goes with decode
+    (B5).
+  - Cell refinement joins when its Triton kernel is ported, with a float64
+    torch reference on the device. Until then it stays on `select`, because its
+    host NumPy path runs for inputs on any device, which the contract does not
+    allow.
+  - `pair_cc` reads its longest run on the host in both implementations (one
+    sync per call, once per merge); fixed when the step is next changed.
+  - Gate: the stream database of a 1000-frame bR file and a PAL file matches
+    `main`'s as closely as two runs of `main` do (`bench/pure/stream_main.py`,
+    `main`'s CLI with `max_lattices` 3; baselines `bench/pure/db/main_*`), and
+    the step counters appear in the stream's `IndexStats.steps`. `main` has no
+    `RunStats`; the batched pipeline's `RunStats` takes them when it comes.
+- **A′. Kernels without caps.** On `main`, work is still chosen by size, or
+  moved off the device for speed, in three places. Each is fixed by its Triton
+  kernel, gated on its own:
+  1. `refine_orientations`: the kernel holds a frame in registers, up to 128
+     peaks and candidates, and one larger frame sends the whole batch to torch.
+     On PAL that is every batch (2,515 of 2,604 frames on 2026-12-03). The
+     kernel should loop over chunks of peaks and take every frame.
+     `batch-pipeline` raised the cap to 8192 and sent larger frames alone to
+     torch; that is not to be ported.
+  2. `blobs` (peak finding): over 4096 foreground pixels, over 1024 blobs, or
+     an oversized blob, and the frame silently goes to torch. This should be
+     capacity, `count` and `overflow`, with the driver retrying on the kernel
+     (B3).
+  3. `refine_cell`: host NumPy for inputs on any device. The fix is the
+     float64 Triton kernel of `batch-pipeline` (d85fc52, already chunked), with
+     a float64 torch reference on the device. `batch-pipeline`'s host 3×3
+     inverses (`cell_to_B`, `B_to_cell`, `predict`) are not to be ported; they
+     become `inv_ex` on the device.
 - **B. Pure references**, one function at a time in pipeline order, with the
   same gate after each; each one joins `steps/` with its existing kernel when
   it is done:

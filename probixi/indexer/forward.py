@@ -8,7 +8,6 @@ import torch
 from torch import Tensor
 
 from ..io.geometry import parse_axis_vector as _parse_axis_vector
-from ..kernels import select
 
 _PANEL_FIELDS = itemgetter(
     "min_ss", "max_ss", "min_fs", "max_fs", "corner_x", "corner_y", "fs", "ss"
@@ -115,11 +114,16 @@ def _lab_xy_pixels(
     positions: Tensor, geometry: dict, bases: Optional[Tensor]
 ) -> Tensor:
     # (N, 2) lab (x, y) in px; positions on no panel use the beam-centre map
-    bc_row = float(geometry["beam_center"][0])
-    bc_col = float(geometry["beam_center"][1])
+    bc = geometry["beam_center"]
+    return _lab_xy(positions, float(bc[0]), float(bc[1]), bases)
+
+
+def _lab_xy(positions: Tensor, bc_row, bc_col, bases: Optional[Tensor]) -> Tensor:
+    # as _lab_xy_pixels, with the beam centre as numbers or 0-dim tensors; no
+    # panels (None or (0, 10)) is the beam-centre map
     rows, cols = positions[:, 0], positions[:, 1]
     xy = torch.stack([cols - bc_col, rows - bc_row], dim=-1)
-    if bases is None:
+    if bases is None or bases.shape[0] == 0:
         return xy
     min_ss, max_ss, min_fs, max_fs = bases[:, 0], bases[:, 1], bases[:, 2], bases[:, 3]
     # each pixel takes the last panel whose ss/fs bounds contain it
@@ -141,16 +145,10 @@ def _lab_xy_pixels(
     return torch.where(on[:, None], placed, xy)
 
 
-def _kernel(t: Tensor, dtype: torch.dtype):
-    if (
-        t.is_cuda
-        and t.device.index == torch.cuda.current_device()
-        and dtype == torch.float32
-        and t.shape[0] > 0
-        and not t.requires_grad
-    ):
-        return select("forward", True)
-    return None
+def _bases_or_empty(geometry: dict, device, dtype: torch.dtype) -> Tensor:
+    # the panel bases, or (0, 10) for the beam-centre map
+    bases = _panel_model_bases(geometry, device, dtype)
+    return bases if bases is not None else torch.empty((0, 10), device=device, dtype=dtype)
 
 
 def detector_to_q(
@@ -162,23 +160,12 @@ def detector_to_q(
     # (N, 2) (row, col) to q (N, 3) in A^-1; frame_rotation maps lab q into the crystal
     if positions.ndim != 2 or positions.shape[-1] != 2:
         raise ValueError("positions must be (N, 2)")
+    from ..steps.lift import STEP as lift
+
     device = positions.device
     g = _geometry_constants(geometry, device=device, dtype=dtype)
     pos = positions.to(device=device, dtype=dtype)
-    bases = _panel_model_bases(geometry, device, dtype)
-
-    kernel = _kernel(pos, dtype)
-    if kernel is not None:
-        q_lab = kernel.lift(pos, bases, g["packed"])
-    else:
-        # q = (s_hat - s0) / lambda with s0 = (0, 0, 1), the beam along +z
-        xy_lab = _lab_xy_pixels(pos, geometry, bases) * g["pix_A"]
-        sq = xy_lab * xy_lab
-        r = torch.sqrt(sq[:, 0] + sq[:, 1] + g["clen_sq"])
-        qz = (g["clen_A"] / r - 1.0) * g["inv_lambda"]
-        q_lab = torch.cat(
-            [(xy_lab / r[:, None]) * g["inv_lambda"], qz[:, None]], dim=-1
-        )
+    q_lab = lift(pos, _bases_or_empty(geometry, device, dtype), g["packed"]).q
     if frame_rotation is None:
         return q_lab
     R = frame_rotation.to(device=device, dtype=dtype)
@@ -234,20 +221,6 @@ def q_to_detector(
         if R.shape != (3, 3):
             raise ValueError("frame_rotation must be (3, 3)")
         qv = qv @ R.transpose(-1, -2)
-    bases = _panel_model_bases(geometry, device, dtype)
-    kernel = _kernel(qv, dtype)
-    if kernel is not None:
-        return kernel.project(qv, bases, g["packed"])
-    inv_lambda = 1.0 / g["wavelength_A"]
-    Sx = qv[:, 0] / inv_lambda
-    Sy = qv[:, 1] / inv_lambda
-    Sz = qv[:, 2] / inv_lambda + 1.0
-    scale = g["clen_A"] / Sz.clamp_min(1e-30)
-    x_pix = (Sx * scale) / g["pix_A"]
-    y_pix = (Sy * scale) / g["pix_A"]
+    from ..steps.project import STEP as project
 
-    if bases is None:
-        col = x_pix + g["bc_col"]
-        row = y_pix + g["bc_row"]
-        return torch.stack([row, col], dim=-1)
-    return _project_to_panels(x_pix, y_pix, Sz > 0, bases)
+    return project(qv, _bases_or_empty(geometry, device, dtype), g["packed"]).xy
