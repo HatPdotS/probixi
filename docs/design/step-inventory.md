@@ -126,7 +126,7 @@ About 16 host syncs per crystal across `_integrate_result`.
 
 | step | where | have |
 |---|---|---|
-| `pair_cc` | ambiguity resolution (`ambigator`) | **step**, Triton; both sides read the longest run on the host |
+| `pair_cc` | ambiguity resolution (`ambigator`) | **step**, Triton and Rust; no host sync, float64 sums |
 
 ## Calibration (reference only, once per run)
 

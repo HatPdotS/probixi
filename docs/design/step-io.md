@@ -61,15 +61,18 @@ candidate. No host sync, given the host sizes of `A` and `q`.
 
 | | name | shape, dtype | meaning |
 |---|---|---|---|
-| in | `offsets` | (n + 1,) i64 | crystal i's reflections are rows `offsets[i]:offsets[i+1]` |
-| in | `keys_a`, `vals_a`, `groups_a` | (total,) i64, f32, i64 | packed hkl (sorted within a crystal), intensities, resolution group |
-| in | `keys_b`, `vals_b` | (total,) i64, f32 | the partners' reflections (same layout) |
-| in | `partners` | (n, C) i32 | C partner crystals per crystal |
+| in | `offsets` | (n + 1,) i32/i64 | crystal i's reflections are rows `offsets[i]:offsets[i+1]` of both sides |
+| in | `keys_a`, `vals_a`, `groups_a` | (Ta,) i32/i64, f32/f64, i32/i64 | ASU slot or packed hkl (sorted within a crystal), intensities, resolution group (outside `0..n_groups-1`: masked) |
+| in | `keys_b`, `vals_b` | (Tb,) i32/i64, dtype of `vals_a` | the partners' reflections (same layout) |
+| in | `partners` | (n, C) i32/i64 | C partner crystals per crystal |
 | params | `n_groups` | int | |
-| out | `cc` | (n, C) f32 | mean Pearson CC over the groups |
+| out | `cc` | (n, C) dtype of `vals_a` | mean over the groups of the Pearson CC on shared reflections (a key matches the partner's first equal key); a group with under two shared or no spread adds 0 |
 | out | `novl` | (n, C) i32 | shared reflections |
 
-Both implementations read the longest run on the host.
+Items are crystals. Sums are float64 on every backend (the reference on MPS:
+float32). No host sync: the reference walks the (reflection, partner) grid in
+chunks sized by shapes, the kernels find each run's search depth themselves.
+Triton and Rust take f32 or f64 values.
 
 ### `refine_cells`: refine orientation and cell of many crystals
 
@@ -105,7 +108,11 @@ device (MPS has no float64).
 | out | `valid` | (C,) bool | false where `B_to_cell` / `cell_to_B` raise |
 | out | `match` | (C,) bool | valid, sorted edges within tolerance, sorted angles within tolerance |
 
-Items are crystals. Reference only.
+Items are crystals. Backends: reference, Triton (CUDA), Rust (CPU), each in
+float32 and float64. The kernels invert by adjugate over determinant (the
+reference by LU), so `valid` may differ only at a determinant of zero to
+rounding; where the cell is invalid `B` is the identity and `U = A`, and the
+`cell` of a singular `A` is unspecified (nan or inf).
 
 ## 2. Pure tensor functions of the candidate stage
 
@@ -131,14 +138,14 @@ All in `indexer/candidates.py`, on padded (F, K) tensors, with no sync.
 | `smooth_logits(logits, kernel, mask, den)` | logits (H, W); 5×5 kernel; mask; denominator | (H, W) masked local average | `smooth_logits_batch` for (B, H, W) |
 | `matched_filter_z(z, kernel, mask, den, zm)` | z (H, W) or (B, H, W); kernel (k, k); mask; denominator | T_s, same shape as z | T = max over the three kernels. On `batch-pipeline` it is divided by the per-kernel scale |
 | threshold (inline in `PeakFinder._extract`) | T (or posterior), mask (H, W) bool; `mf_threshold` (or posterior threshold) | binary (H, W) bool | |
-| `filter_blobs(stats, size_min, size_max, eccentricity_max, peakedness_min, footprint_scale, threshold, footprint_tolerance)` | `BlobStats`: size, eccentricity, peakedness, response_max (n,); 2, 30, 5, 1.2, max(σ), T, 4 | keep (n,) bool | with `footprint_cap(response_max, scale, threshold, tolerance)` → cap (n,) |
+| `filter_blobs(stats, size_min, size_max, eccentricity_max, peakedness_min, footprint_scale, threshold, footprint_tolerance)` | `BlobStats`: size, eccentricity, peakedness, response_max (n,); 2, 30, 5, 1.2, max(σ), T, 4 | keep (n,) bool | with `footprint_cap(response_max, scale, threshold, tolerance)` → cap (n,). Registered: step `filter_blobs(size, eccentricity, peakedness, response_max, Params) → (keep, cap)`, items blobs, reference, Triton and Rust in f32/f64; the old functions are facades |
 
 ### Indexing (`indexer/indexer.py`)
 
 | function (today) | inputs | outputs | note |
 |---|---|---|---|
-| `_cap_peak_data` | positions (N, 2), intensities, sigmas, weights, bg sum, n_pixels, n_masked (N,), each optional; `max_index_peaks` (None by default) | the same seven, the brightest `cap` | a method only for the cap; as a step: `cap_peaks(peaks, cap)` |
-| `_seed_keep_indices` | q (N, 3), intensities (N,) or None; `max_seed_peaks` 80 | index (≤ 80,) i64 or None | brightest, else the lowest \|q\| |
+| `_cap_peak_data` | positions (N, 2), intensities, sigmas, weights, bg sum, n_pixels, n_masked (N,), each optional; `max_index_peaks` (None by default) | the same seven, the brightest `cap` | registered: `cap_peaks(positions, intensities, sigmas, weights, peak_bg, peak_npix, peak_nmask, Params(cap))`, each a `Ragged` over frames (or None), items frames, output sizes `min(N_f, cap)` from the host sizes; ties in peak order, NaN brightest. Reference, Triton (CUDA) and Rust (CPU), bit for bit; `Indexer._cap_peak_data` and `_cap_frames` are its facades |
+| `_seed_keep_indices` | q (N, 3), intensities (N,) or None; `max_seed_peaks` 80 | index (≤ 80,) i64 or None | brightest, else the lowest \|q\|. Registered: step `select_seed_peaks(q, intensities, Params(cap)) → (index, capped)`, items frames: `index` is `arange(N)` where nothing is dropped (the facade's None), else the cap best, equal keys in index order; reference, Triton and Rust in f32/f64 |
 
 ### `batch-pipeline` only
 

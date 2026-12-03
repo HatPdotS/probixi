@@ -9,6 +9,9 @@ import torch
 from torch import Tensor
 
 from ...kernels import select, tensor_key
+from ...steps.local_mean_var import STEP as local_mean_var, Params as LocalParams
+from ...steps.matched_filter import STEP as MATCHED_FILTER
+from ...steps.matched_filter import Params as MatchedFilterParams
 from ..noise.model import NoiseModel
 from .blobs import (
     BlobStats,
@@ -21,12 +24,8 @@ from .blobs import (
 )
 from .neighborhood import (
     LOCAL_BG_CLIP_K,
-    annulus_count,
     gaussian_kernel_2d,
-    local_mean_var,
-    mask_denominator,
     matched_filter_denominator,
-    matched_filter_z,
     smooth_logits,
     smooth_logits_batch,
 )
@@ -374,19 +373,25 @@ class PeakFinder:
         # denominators and annulus count depend only on the mask
         mkey = self.noise._mask_version
         if self._den_key != mkey or self._smooth_den is None:
-            self._smooth_den = mask_denominator(cache["mask"], self._kernel)
+            from ...steps.mask_constants import STEP as MASK_CONSTANTS
+            from ...steps.mask_constants import Params, dtype_name
+
+            # the setup step mask_constants: every constant of this mask in one call
+            annulus = (self.local_inner_radius, self.local_outer_radius)
+            c = MASK_CONSTANTS(
+                cache["mask"],
+                self._kernel,
+                tuple(self._mf_kernels) if self.matched_filter else (),
+                Params(
+                    annulus if self.local_background else None,
+                    dtype_name(self._kernel.dtype),
+                ),
+            )
+            self._smooth_den = c.smooth_den
             if self.matched_filter:
-                self._mf_bank_den = [
-                    matched_filter_denominator(cache["mask"], k)
-                    for k in self._mf_kernels
-                ]
+                self._mf_bank_den = list(c.mf_den.unbind(0))
             if self.local_background:
-                self._annulus_count = annulus_count(
-                    cache["mask"],
-                    self.local_inner_radius,
-                    self.local_outer_radius,
-                    dtype=self._kernel.dtype,
-                )
+                self._annulus_count = c.count
             self._den_key = mkey
         return cache
 
@@ -429,10 +434,9 @@ class PeakFinder:
         local_mean, local_var = local_mean_var(
             frame - mean0,
             pred["mask"],
-            self.local_inner_radius,
-            self.local_outer_radius,
-            count=self._annulus_count,
-            clip_hi=LOCAL_BG_CLIP_K * var0.sqrt(),
+            self._annulus_count,
+            LOCAL_BG_CLIP_K * var0.sqrt(),
+            LocalParams(self.local_inner_radius, self.local_outer_radius),
         )
         mean_eff = mean0 + local_mean
         if flux:
@@ -445,12 +449,13 @@ class PeakFinder:
 
     @torch.no_grad()
     def _mf_scale_max(self, z: Tensor, mask: Tensor) -> Tensor:
-        zb = z.view(1, 1, *z.shape) if z.ndim == 2 else z.unsqueeze(1)
-        zm = zb * mask.to(z).view(1, 1, *mask.shape)
+        # max over the bank of the step matched_filter's responses, (H, W) or (B, H, W)
         stat: Optional[Tensor] = None
-        dens = self._mf_bank_den or [None] * len(self._mf_kernels)
+        dens = self._mf_bank_den or [
+            matched_filter_denominator(mask, k) for k in self._mf_kernels
+        ]
         for k, den in zip(self._mf_kernels, dens):
-            t = matched_filter_z(z, k, mask, den=den, zm=zm)
+            t = MATCHED_FILTER(z, k, mask, den, MatchedFilterParams()).T
             stat = t if stat is None else torch.maximum(stat, t)
         assert stat is not None, "matched filter requires at least one kernel scale"
         return stat

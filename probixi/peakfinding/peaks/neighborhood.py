@@ -98,11 +98,12 @@ def _box_sum(x: Tensor, radius: int) -> Tensor:
 def annulus_count(
     mask: Tensor, inner_radius: int, outer_radius: int, dtype: torch.dtype
 ) -> Tensor:
-    # per-pixel valid-pixel count over the (outer minus inner) box annulus
-    m = mask.to(dtype)
-    co = _box_sum(m, outer_radius)
-    ci = _box_sum(m, inner_radius) if inner_radius >= 1 else torch.zeros_like(co)
-    return (co - ci).clamp_min(1.0)
+    # per-pixel valid-pixel count over the (outer minus inner) box annulus:
+    # the step mask_constants (probixi/steps/mask_constants), in the old signature
+    from ...steps.mask_constants import STEP, Params, dtype_name
+
+    params = Params((inner_radius, outer_radius), dtype_name(dtype))
+    return STEP(mask, None, (), params).count
 
 
 @torch.no_grad()
@@ -114,28 +115,12 @@ def local_mean_var(
     count: Optional[Tensor] = None,
     clip_hi: Optional[Tensor] = None,
 ) -> tuple[Tensor, Tensor]:
-    # Masked mean, var of min(residual, clip_hi) over inner < |offset|_inf <= outer
-    m = mask.to(residual.dtype)
-    if clip_hi is not None:
-        residual = torch.minimum(residual, clip_hi.to(residual.dtype))
-    rm = residual * m
-    rm2 = residual * rm
-    so = _box_sum(rm, outer_radius)
-    s2o = _box_sum(rm2, outer_radius)
-    if inner_radius >= 1:
-        si = _box_sum(rm, inner_radius)
-        s2i = _box_sum(rm2, inner_radius)
-    else:
-        si = torch.zeros_like(so)
-        s2i = torch.zeros_like(s2o)
-    if count is None:
-        co = _box_sum(m, outer_radius)
-        ci = _box_sum(m, inner_radius) if inner_radius >= 1 else torch.zeros_like(co)
-        count = (co - ci).clamp_min(1.0)
-    mean = (so - si) / count
-    ex2 = (s2o - s2i) / count
-    var = (ex2 - mean * mean).clamp_min(0.0)
-    return mean, var
+    # Masked mean, var of min(residual, clip_hi) over inner < |offset|_inf <= outer:
+    # the local_mean_var step (probixi/steps/local_mean_var), in the old signature
+    from ...steps.local_mean_var import STEP, Params
+
+    out = STEP(residual, mask, count, clip_hi, Params(inner_radius, outer_radius))
+    return out.mean, out.var
 
 
 @torch.no_grad()
@@ -146,44 +131,37 @@ def matched_filter_z(
     den: Optional[Tensor] = None,
     zm: Optional[Tensor] = None,
 ) -> Tensor:
-    # u = K/||K|| = outer(uhat, uhat); numerator is two 1D convs
-    u = (kernel / kernel.norm().clamp_min(1e-12)).to(z)
-    kH, kW = u.shape
-    uhat = _separable_1d(u)
-    if zm is None:
-        zb = z.view(1, 1, *z.shape) if z.ndim == 2 else z.unsqueeze(1)
-        zm = zb * mask.to(z).view(1, 1, *mask.shape)
-    num = _sep_correlate(zm, uhat, "constant")
+    # The step probixi.steps.matched_filter, (H, W) or (B, H, W). zm, once a
+    # precomputed z * mask, is accepted for the old signature and not needed.
+    from ...steps.matched_filter import STEP, Params
+
     if den is None:
+        # den = sum(u^2 m): unit variance under H0 however much of u is masked
+        u = (kernel / kernel.norm().clamp_min(1e-12)).to(z)
+        kH, kW = u.shape
         pad = (kW // 2, kW // 2, kH // 2, kH // 2)
         m = mask.to(z).view(1, 1, *mask.shape)
         den = F.conv2d(F.pad(m, pad), (u * u).view(1, 1, kH, kW)).reshape(mask.shape)
-    # den = sum(u^2 m): unit variance under H0 however much of u is masked
-    return num.reshape(z.shape) / den.clamp_min(1e-12).sqrt()
+    return STEP(z, kernel, mask, den, Params()).T
 
 
 @torch.no_grad()
 def matched_filter_denominator(mask: Tensor, kernel: Tensor) -> Tensor:
-    # Per-pixel valid kernel energy sum(u^2 * mask)
-    u = kernel / kernel.norm().clamp_min(1e-12)
-    kH, kW = u.shape
-    pad = (kW // 2, kW // 2, kH // 2, kH // 2)
-    m = mask.to(u).view(1, 1, *mask.shape)
-    return F.conv2d(F.pad(m, pad), (u * u).view(1, 1, kH, kW)).reshape(mask.shape)
+    # Per-pixel valid kernel energy sum(u^2 * mask): the step mask_constants
+    from ...steps.mask_constants import STEP, Params, dtype_name
+
+    return STEP(mask, None, (kernel,), Params(None, dtype_name(kernel.dtype))).mf_den[0]
 
 
 @torch.no_grad()
 def mask_denominator(mask: Tensor, kernel: Tensor) -> Tensor:
-    # Per-pixel kernel weight on valid pixels, the normaliser of smooth_logits
+    # Per-pixel kernel weight on valid pixels, the normaliser of smooth_logits:
+    # the step mask_constants
+    from ...steps.mask_constants import STEP, Params, dtype_name
+
     if kernel.ndim != 2:
         raise ValueError("kernel must be 2D")
-    kH, kW = kernel.shape
-    pad = (kW // 2, kW // 2, kH // 2, kH // 2)
-    k = kernel.view(1, 1, kH, kW)
-    m = mask.to(kernel).view(1, 1, *mask.shape)
-    return (
-        F.conv2d(F.pad(m, pad, mode="reflect"), k).reshape(mask.shape).clamp_min(1e-12)
-    )
+    return STEP(mask, kernel, (), Params(None, dtype_name(kernel.dtype))).smooth_den
 
 
 @torch.no_grad()
@@ -193,19 +171,11 @@ def smooth_logits(
     mask: Optional[Tensor] = None,
     den: Optional[Tensor] = None,
 ) -> Tensor:
-    # mask-weighted local average, K separable (2x 1D conv)
+    # Mask-weighted local average of one (H, W) frame: the step
+    # probixi.steps.smooth_logits (K separable, reflect-padded)
     if logits.ndim != 2 or kernel.ndim != 2:
         raise ValueError("logits and kernel must be 2D")
-    a = _separable_1d(kernel).to(logits)
-    if mask is None:
-        return _sep_correlate(logits.view(1, 1, *logits.shape), a, "reflect").reshape(
-            logits.shape
-        )
-    m = mask.to(logits)
-    num = _sep_correlate((logits * m).view(1, 1, *logits.shape), a, "reflect").reshape(
-        logits.shape
-    )
-    return num / (den if den is not None else mask_denominator(m, kernel))
+    return _smooth_logits_step(logits, kernel, mask, den)
 
 
 @torch.no_grad()
@@ -215,12 +185,17 @@ def smooth_logits_batch(
     mask: Optional[Tensor] = None,
     den: Optional[Tensor] = None,
 ) -> Tensor:
-    # Batched smooth_logits; logits (B,H,W), den (H,W) broadcasts over the batch
+    # Batched smooth_logits; logits (B,H,W), mask and den (H,W) shared by the batch
     if logits.ndim != 3 or kernel.ndim != 2:
         raise ValueError("logits must be 3D (B,H,W) and kernel must be 2D")
-    a = _separable_1d(kernel).to(logits)
-    if mask is None:
-        return _sep_correlate(logits.unsqueeze(1), a, "reflect").squeeze(1)
-    m = mask.to(logits)
-    num = _sep_correlate((logits * m).unsqueeze(1), a, "reflect").squeeze(1)
-    return num / (den if den is not None else mask_denominator(mask, kernel))
+    return _smooth_logits_step(logits, kernel, mask, den)
+
+
+def _smooth_logits_step(
+    logits: Tensor, kernel: Tensor, mask: Optional[Tensor], den: Optional[Tensor]
+) -> Tensor:
+    from ...steps.smooth_logits import STEP
+
+    if mask is not None and den is None:
+        den = mask_denominator(mask, kernel)
+    return STEP(logits, kernel, mask, den).smoothed

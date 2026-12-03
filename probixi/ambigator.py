@@ -17,7 +17,6 @@ PathLike = Union[str, Path]
 
 _RADIX = 1 << 21
 _HALF = _RADIX // 2
-_PAD = 0x7FFFFFFF  # int32 max: pads the end of every sorted run
 _MIN_COMMON = 4
 
 # CC shells as 1/d in nm^-1; 1 to 2 nm^-1 (10 to 5 A) is not correlated
@@ -618,80 +617,13 @@ def _to_asu(hkl: Tensor, ops) -> Tensor:
     return best[inverse]
 
 
-def _cc_from_sums(sxy, sx, sy, sx2, sy2, count, n_groups):
-    # Pearson CC per shell, averaged over all n_groups shells; an empty shell adds 0
-    safe = count.clamp(min=1.0)
-    t1 = sx2 - sx * sx / safe
-    t2 = sy2 - sy * sy / safe
-    good = (count >= 2.0) & (t1 > 0.0) & (t2 > 0.0)
-    cc = torch.where(good, (sxy - sx * sy / safe) / (t1 * t2).sqrt(), 0.0)
-    return cc.sum(-1) / n_groups, count.sum(-1).to(torch.int32)
+def _pair_cc_reference(offsets, keys_a, vals_a, groups_a, keys_b, vals_b, partners, n_groups):
+    # the pair_cc step's torch reference (probixi/steps/pair_cc), in the old signature
+    from .steps.pair_cc import Params
+    from .steps.pair_cc.reference import pair_cc
 
-
-def _gather_rows(offsets, keys, vals, groups, index, width):
-    # CSR runs of index as dense (len(index), width) blocks padded with _PAD
-    start = offsets[index].long()
-    length = (offsets[index + 1] - offsets[index]).long()
-    column = torch.arange(width, device=keys.device)
-    live = column < length.unsqueeze(1)
-    at = (start.unsqueeze(1) + column).clamp_(max=keys.numel() - 1)
-    return (
-        torch.where(live, keys[at], _PAD),
-        torch.where(live, vals[at], 0.0),
-        None if groups is None else torch.where(live, groups[at], -1),
-    )
-
-
-def _pair_cc_reference(
-    offsets,
-    keys_a,
-    vals_a,
-    groups_a,
-    keys_b,
-    vals_b,
-    partners,
-    n_groups,
-    budget=1 << 22,
-):
-    n, ncorr = partners.shape
-    width = max(1, int((offsets[1:] - offsets[:-1]).max()))
-    rows = max(1, budget // (ncorr * width))  # crystals per chunk, ~budget elements
-    cc = torch.empty((n, ncorr), dtype=torch.float32, device=keys_a.device)
-    novl = torch.empty((n, ncorr), dtype=torch.int32, device=keys_a.device)
-    source = torch.arange(n, device=keys_a.device)
-
-    for lo in range(0, n, rows):
-        hi = min(lo + rows, n)
-        left = source[lo:hi].repeat_interleave(ncorr)
-        ka, va, ga = _gather_rows(offsets, keys_a, vals_a, groups_a, left, width)
-        kb, vb, _ = _gather_rows(
-            offsets, keys_b, vals_b, None, partners[lo:hi].reshape(-1).long(), width
-        )
-        # runs are sorted and _PAD sorts last, so searchsorted finds shared slots
-        at = torch.searchsorted(kb.contiguous(), ka.contiguous()).clamp_(max=width - 1)
-        hit = (kb.gather(1, at) == ka) & (ka != _PAD)
-        bv = vb.gather(1, at)
-        sums = []
-        for group in range(n_groups):
-            weight = (hit & (ga == group)).to(torch.float32)
-            a = weight * va
-            b = weight * bv
-            sums.append(
-                torch.stack(
-                    [
-                        (a * bv).sum(1),
-                        a.sum(1),
-                        b.sum(1),
-                        (a * va).sum(1),
-                        (b * bv).sum(1),
-                        weight.sum(1),
-                    ]
-                )
-            )
-        pair_cc, pair_n = _cc_from_sums(*torch.stack(sums, dim=-1), n_groups)
-        cc[lo:hi] = pair_cc.view(hi - lo, ncorr)
-        novl[lo:hi] = pair_n.view(hi - lo, ncorr)
-    return cc, novl
+    out = pair_cc(offsets, keys_a, vals_a, groups_a, keys_b, vals_b, partners, Params(n_groups))
+    return out.cc, out.novl
 
 
 def _pass(cc, cc_r, valid, valid_r, partners, assignments):
