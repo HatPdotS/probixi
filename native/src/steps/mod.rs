@@ -8,6 +8,7 @@ pub mod project;
 pub mod pair_cc;
 pub mod cell_check;
 pub mod refine_cells;
+pub mod cap_peaks;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     lift::register(m)?;
@@ -15,5 +16,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     pair_cc::register(m)?;
     cell_check::register(m)?;
     refine_cells::register(m)?;
+    cap_peaks::register(m)?;
     Ok(())
 }
