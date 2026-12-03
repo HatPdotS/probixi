@@ -222,3 +222,19 @@ def test_missing_pixels_reach_peak_extraction_as_invalid():
     assert results[0].valid_mask[10:20, 30:40].all() and results[2].valid_mask[10:20, 30:40].all()
     # and the filled pixels are not taken for signal
     assert cleaned.frames[1, 10:20, 30:40].eq(100.0).all()
+
+
+def test_save_calibration_drops_the_cleaned_frames_masks(tmp_path):
+    # rank 0 shares its calibration with torch.save: the weak references to the
+    # frames cleaned at load must not go with it
+    import types
+
+    from probixi.batch import save_calibration
+    from probixi.peakfinding.noise.model import NoiseModel
+
+    noise = NoiseModel((6, 7), mode="online")
+    stack = torch.zeros((2, 6, 7))
+    noise.remember_cleaned(stack.unbind(0), torch.ones((2, 6, 7), dtype=torch.bool).unbind(0))
+    host = types.SimpleNamespace(_noise=noise, _finder=None)
+    save_calibration(host, str(tmp_path / "cal.pt"))
+    assert noise._cleaned == () and (tmp_path / "cal.pt").exists()

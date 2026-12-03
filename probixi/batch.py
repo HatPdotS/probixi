@@ -487,6 +487,8 @@ def save_calibration(probixi: BatchProbixi, path: str) -> None:
     noise = probixi._noise
     if isinstance(noise, FrameRadialNoise):
         noise._cache, noise._last = (), None
+    if noise is not None:
+        noise._cleaned = ()  # the masks of the frames cleaned at load
     if probixi._finder is not None:
         probixi._finder._mf_cache = ()
     for scale in (getattr(probixi, "_scale_ref", None),):
