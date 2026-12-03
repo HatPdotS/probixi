@@ -18,6 +18,7 @@ pub mod mask_constants;
 pub mod local_mean_var;
 pub mod matched_filter;
 pub mod candidates;
+pub mod clean_frames;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     lift::register(m)?;
@@ -35,5 +36,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     local_mean_var::register(m)?;
     matched_filter::register(m)?;
     candidates::register(m)?;
+    clean_frames::register(m)?;
     Ok(())
 }

@@ -22,4 +22,5 @@ STEPS = {
     "mask_constants": "probixi.steps.mask_constants",
     "local_mean_var": "probixi.steps.local_mean_var",
     "matched_filter": "probixi.steps.matched_filter",
+    "clean_frames": "probixi.steps.clean_frames",
 }

@@ -298,6 +298,21 @@ class NoiseModel(nn.Module):
         not depend on the frame; a per-frame model overrides this.
         """
 
+    #: the file's per-pixel reference level, which a missing pixel takes at load
+    #: (batch.fit_batch sets it; the step clean_frames reads it)
+    frame_fill: Optional[Tensor] = None
+
+    def flag_maps(self) -> tuple[Tensor, Tensor, Tensor]:
+        """``below, above, equal`` of the geometry's value flags, for the step
+        clean_frames (compiled once)."""
+        maps = getattr(self, "_flag_maps", None)
+        if maps is None:
+            from ...steps.clean_frames import flag_maps
+
+            maps = flag_maps(self.value_flags, self.frame_size, self.valid_mask.device)
+            self._flag_maps = maps
+        return maps
+
     @torch.no_grad()
     def clean(self, frame: Tensor) -> tuple[Tensor, Optional[Tensor]]:
         self.observe(frame)

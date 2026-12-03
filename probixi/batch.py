@@ -37,6 +37,9 @@ from .kernels import select
 from .peakfinding.noise.model import ROBUST_K, NoiseModel
 from .peakfinding.noise.radial_frame import FrameRadialNoise, RadialFit, RadialScale
 from .probixi import Probixi
+from .steps.clean_frames import STEP as CLEAN_FRAMES
+from .steps.clean_frames import Out as Cleaned
+from .steps.clean_frames import Params as CleanParams
 
 __all__ = ["BatchProbixi", "fit_batch", "run_batches", "run_parallel", "BatchFit"]
 
@@ -68,6 +71,24 @@ class BatchFit:
     radial: Optional[RadialFit] = None
 
 
+def clean(
+    noise: Optional[NoiseModel],
+    frames: torch.Tensor,
+    dtype: torch.dtype,
+    fill: Optional[torch.Tensor] = None,
+) -> Cleaned:
+    """Frames as decoded, cleaned at load (the step clean_frames): a pixel that
+    fails the geometry's value flags, or is not finite, is missing in that frame
+    and takes ``fill`` (the file's reference level, ``noise.frame_fill``).
+    Before the noise model exists the frames are only converted."""
+    name = str(dtype).removeprefix("torch.")
+    if noise is None:
+        frames = frames.to(dtype)
+        return Cleaned(frames, torch.ones_like(frames, dtype=torch.bool))
+    below, above, equal = noise.flag_maps()
+    return CLEAN_FRAMES(frames, below, above, equal, fill, CleanParams(name))
+
+
 def _levels(frames: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
     # mean over valid pixels per frame; a mean stays continuous on integer counts
     m = mask.reshape(-1)
@@ -93,41 +114,58 @@ def fit_batch(
     updates the model. The spread is floored at ``sqrt(max(mean, 1))``, the
     Poisson spread for a photon-counting detector, so a pixel that read the same
     count in the whole reference is not pinned to it.
+
+    Frames are cleaned at load (:func:`clean`): a missing value is left out of
+    the reference, whose mean is then each pixel's fill (``noise.frame_fill``)
+    in every frame read after it.
     """
     t0 = time.perf_counter()
     n = source.n_frames
     mask = noise.valid_mask
     k = min(REFERENCE_FRAMES, n)
     picks = sorted({int(round(i * (n - 1) / max(k - 1, 1))) for i in range(k)})
-    ref = torch.cat(
-        [
-            source.decode(picks[s : s + DECODE_BATCH]).to(dtype)
-            for s in range(0, len(picks), DECODE_BATCH)
-        ]
-    )
+    cleaned = [
+        clean(noise, source.decode(picks[s : s + DECODE_BATCH]), dtype)
+        for s in range(0, len(picks), DECODE_BATCH)
+    ]
+    ref = torch.cat([c.frames for c in cleaned])
+    ok = torch.cat([c.ok for c in cleaned])
+    del cleaned
     drop = max(1, math.ceil(REFERENCE_TRIM * len(picks)))
-    keep = max(1, len(picks) - drop)
-    # each pixel's largest values out: a top-k is far cheaper than a sort
-    top = ref.topk(min(drop, len(picks) - 1), dim=0).values if len(picks) > 1 else None
-    total = ref.sum(0) - (top.sum(0) if top is not None else 0.0)
-    squares = (ref * ref).sum(0) - ((top * top).sum(0) if top is not None else 0.0)
+    # missing values out: neither summed nor among each pixel's largest
+    n_ok = ok.sum(0)
+    kept = torch.where(ok, ref, 0.0)
+    if len(picks) > 1:
+        # each pixel's largest values out: a top-k is far cheaper than a sort
+        top = torch.where(ok, ref, -torch.inf).topk(min(drop, len(picks) - 1), dim=0).values
+        real = torch.isfinite(top)
+        top = torch.where(real, top, 0.0)
+        n_keep = n_ok - real.sum(0)
+        total = kept.sum(0) - top.sum(0)
+        squares = (kept * kept).sum(0) - (top * top).sum(0)
+        del top, real
+    else:
+        n_keep = n_ok
+        total, squares = kept.sum(0), (kept * kept).sum(0)
+    keep = n_keep.to(dtype).clamp_min(1.0)
     centre = total / keep
-    spread = (
-        ((squares - keep * centre * centre) / (keep - 1)).clamp_min(0.0).sqrt()
-        if keep > 1
-        else torch.zeros_like(centre)
+    spread = torch.where(
+        n_keep > 1,
+        ((squares - keep * centre * centre) / (keep - 1.0).clamp_min(1.0)).clamp_min(0.0).sqrt(),
+        0.0,
     )
     ceiling = centre + ROBUST_K * torch.maximum(spread, centre.clamp_min(1.0).sqrt())
-    level_ref = float(_levels(ref, mask).median())
-    del ref, top
+    level_ref = float(_levels(torch.where(ok, ref, centre), mask).median())
+    del ref, ok, kept
 
     noise.reset()
+    noise.frame_fill = centre
     robust, noise.robust_update = noise.robust_update, False
     views = views or not isinstance(noise, FrameRadialNoise)
     used, blank = 0, []
     try:
         for s in range(0, n, DECODE_BATCH):
-            frames = source.decode(range(s, min(s + DECODE_BATCH, n))).to(dtype)
+            frames = clean(noise, source.decode(range(s, min(s + DECODE_BATCH, n))), dtype, centre).frames
             levels = _levels(frames, mask).tolist()
             clipped = torch.minimum(frames, ceiling) if views else frames
             for j, (frame, lv) in enumerate(zip(clipped, levels)):
@@ -142,7 +180,7 @@ def fit_batch(
     fit = BatchFit(n, used, len(blank), level_ref, 0.0, ceiling, blank)
     if isinstance(noise, FrameRadialNoise):
         fit.radial = noise.fit_radial(
-            lambda idx: source.decode(idx).to(dtype),
+            lambda idx: clean(noise, source.decode(idx), dtype, centre).frames,
             n,
             ceiling,
             centre,
@@ -202,7 +240,7 @@ class BatchProbixi(Probixi):
                 "batch mode reads frames of the current file only"
             ) from None
         for s in range(0, len(idx), DECODE_BATCH):
-            frames = self._current.decode(idx[s : s + DECODE_BATCH]).to(self.dtype)
+            frames = self._clean(self._current.decode(idx[s : s + DECODE_BATCH]))
             yield from self._prepared(frames)
 
     def fit_noise(self, frames) -> "BatchProbixi":
@@ -215,8 +253,13 @@ class BatchProbixi(Probixi):
         """Frames ``lo:hi`` of the current file, decoded on the device."""
         hi = self._current.n_frames if hi is None else hi
         for s in range(lo, hi, DECODE_BATCH):
-            frames = self._current.decode(range(s, min(s + DECODE_BATCH, hi)))
-            yield from self._prepared(frames.to(self.dtype))
+            frames = self._clean(self._current.decode(range(s, min(s + DECODE_BATCH, hi))))
+            yield from self._prepared(frames)
+
+    def _clean(self, frames: torch.Tensor) -> torch.Tensor:
+        # the data cleaning step at load, with the current file's fill
+        noise = self._noise
+        return clean(noise, frames, self.dtype, noise.frame_fill if noise is not None else None).frames
 
     def _prepared(self, frames: torch.Tensor):
         # the stack's frames, their per-frame noise models fitted together
