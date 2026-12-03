@@ -296,9 +296,9 @@ find_peaks        reference               (rust: probixi_native is not installed
 ```
 
 The CLI prints the same table (`probixi --backends-report`). The plan is
-checked when a pipeline starts (`Probixi` construction, `run_batches`): under
-`strict`, a step without a usable kernel fails there, with its reason, before
-any data is read. Each spawned worker builds its own `env` and plan and
+checked when a pipeline starts (`Probixi` construction): a registered kernel
+that `env` makes unavailable on the run's device is a fallback (§7), so under
+`error` the run fails there, with its reason, before any data is read. Each spawned worker builds its own `env` and plan and
 reports them; a worker whose plan differs from its parent's is logged.
 
 ### Per call
@@ -306,31 +306,55 @@ reports them; a worker whose plan differs from its parent's is logged.
 `Step.__call__` walks the plan: `accepts(meta)` per backend, items refused go
 to the next in line (`Ragged` and item-axis tensors are split and merged
 generically from the declared item axis), the backend runs, and the call is
-counted (§8). Under `strict` a refused item is an error naming the step, the
-backend and the reason. The overhead stays at microseconds: the plan is a
-cached list, and `accepts` reads only host metadata.
+counted (§8). Every refused item is a fallback, handled by the fallback
+policy (§7) before anything runs. The overhead stays at microseconds: the plan
+is a cached list, and `accepts` reads only host metadata.
 
 ## 7. Policy
 
-- `PROBIXI_BACKENDS`: `auto` (default), `reference`, `strict`, plus per-step
-  overrides, e.g. `auto,integrate=reference,refine_cell=strict`.
-- A backend runs on the device of its inputs. Moving data to another device
-  (MPS to CPU for a float64 step, say) is the driver's decision, never the
-  dispatcher's.
-- `use_backends(...)`: the same as a context manager (a ContextVar, as now).
-- CLI `--backends`, passed to workers like `--accelerated-calibration` today.
-- `Engine.AUTO / REFERENCE / ACCELERATED` and `use_engine` remain as aliases of
-  `auto` / `reference` / `strict`, so tests and scripts keep working.
-- Calibration keeps its own policy (reference by default), as now.
+Two settings, kept apart: which backends to prefer, and what to do when work
+cannot run where they say.
+
+- `PROBIXI_BACKENDS`: `auto` (default: the plan's order) or `reference`, plus
+  per-step overrides, e.g. `auto,integrate=reference`.
+- `PROBIXI_FALLBACK`: `warn` (default) or `error`, plus per-step overrides,
+  e.g. `warn,refine_orientations=error`.
+- `use_backends(backends=..., fallback=...)`: both as a context manager (a
+  ContextVar, as now). CLI `--backends` and `--fallback`, passed on to the
+  workers.
+
+**A fallback** is any work that leaves the backend or device the plan prefers:
+
+1. items a kernel refuses (`accepts`), run by the next backend in line or the
+   reference;
+2. a kernel registered for the device that `env` says is unavailable there
+   (Triton missing, the native module missing or of another protocol);
+3. a move of data to another device in driver code (GPU to CPU, MPS to CPU for
+   a float64 step). A backend runs on the device of its inputs, and the
+   dispatcher never moves data; the driver may, but only through one helper,
+   `steps.move(x, device, step=..., reason=...)`, which applies this policy.
+
+Not a fallback: the reference on a device for which no kernel is registered,
+and the reference chosen on purpose (`reference`, a per-step override, or
+calibration, which runs under `reference` as `Probixi.calibrate` does now).
+
+- `warn`: the work goes on. A warning is logged once per (step, backend,
+  device, reason) per process, and every fallback item is counted (§8).
+- `error`: `FallbackError`, naming the step, the backend, the device and the
+  reason, raised before the work runs.
+
+The old names stay as aliases, so tests and scripts keep working:
+`Engine.AUTO` is `auto` with `warn`, `Engine.REFERENCE` is `reference`, and
+`Engine.ACCELERATED` (and `strict`) is `auto` with `error`.
 
 ## 8. Telemetry, capture and replay
 
-- **Counters** per (step, backend): calls, items, items refused with their
-  reason, and optionally time (`PROBIXI_STEP_TIMING=1` synchronises around
-  steps, as `bench/noise/profile2.py` does now). They go into `RunStats` per
-  file and are summarised at the end of a run. A warning is logged once per
-  step when more than 1 % of its items fall back. That would have shown PAL's
-  8 % on the first run.
+- **Counters** per (step, backend): calls, items, fallback items per
+  (backend, device, reason), and optionally time (`PROBIXI_STEP_TIMING=1`
+  synchronises around steps, as `bench/noise/profile2.py` does now). They go
+  into `RunStats` per file and are summarised at the end of a run, with every
+  fallback listed. With the default `warn`, PAL's orientation fallback would
+  have been logged on its first batch.
 - **Capture**: `PROBIXI_CAPTURE=DIR` with a step list and a sampling rate saves
   the arguments of real calls (and which backend ran) to `DIR/<step>/*.pt`.
   Because steps are pure, the arguments are the whole input.
