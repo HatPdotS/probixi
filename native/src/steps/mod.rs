@@ -4,8 +4,10 @@
 use pyo3::prelude::*;
 
 pub mod lift;
+pub mod smooth_logits;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     lift::register(m)?;
+    smooth_logits::register(m)?;
     Ok(())
 }
