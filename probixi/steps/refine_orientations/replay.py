@@ -1,16 +1,17 @@
 """Replay adapters for the recorded refine_orientations calls of phase A.
 
-Those records hold the step's old signature: per-frame lists of candidates, peaks
-and weights, and a list of RefineResult whose history is the loss summed over
-every candidate of the call. Each adapter maps a record to the step (``Ragged``
-over frames), runs one backend and gives the output in the recorded form:
+Those records (bench/capture/main/<set>/refine_orientations) hold the step's
+old signature: per-frame lists of candidates, peaks and weights, and a list of
+RefineResult whose history is the loss summed over every candidate of the call.
+Each adapter maps a record to the step (``Ragged`` over frames), runs one
+backend and gives the output in the recorded form::
 
-    bench/capture/replay.py DIR refine_orientations tests.replay_refine_orientations:triton
+    bench/capture/replay.py DIR refine_orientations probixi.steps.refine_orientations.replay:triton
 """
 
 from __future__ import annotations
 
-from probixi.steps.refine_orientations import STEP, pack, unpack
+from . import STEP, pack, unpack
 
 
 def _run(backend, A, q, weights, params):

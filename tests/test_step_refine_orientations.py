@@ -145,7 +145,8 @@ def test_reference_layout_and_edge_cases():
 def test_facade_gives_one_result_per_frame_with_a_frame_of_no_weights():
     A, q, w = _frames(2, [(5, 30), (3, 20)])
     w[1] = None
-    res = refine_multiframe_known_B(A, q, q_tolerance=TOL, max_iters=30, weights_per_frame=w)
+    with steps.use_backends("reference"):
+        res = refine_multiframe_known_B(A, q, q_tolerance=TOL, max_iters=30, weights_per_frame=w)
     out = STEP.run("reference", *pack(A, q, [w[0], torch.ones(20)]), Params(TOL, 1e-3, 30, 10, 6))
     assert [r.A.shape for r in res] == [(5, 3, 3), (3, 3, 3)]
     assert [r.hkl.shape for r in res] == [(5, 30, 3), (3, 20, 3)]

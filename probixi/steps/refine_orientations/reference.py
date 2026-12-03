@@ -57,15 +57,17 @@ def refine_orientations(A: Ragged, q: Ragged, weights: Optional[Ragged], params:
     # identity padding keeps the inverse finite for absent candidates
     A_anchor = eye.expand(F, K_max, 3, 3).clone()
     A_anchor[cf, ck] = A.values
-    cand_mask = torch.zeros(F, K_max, dtype=torch.bool, device=device)
-    cand_mask[cf, ck] = True
+    # masks from the run lengths (a scalar written by index would be a host copy)
+    cand_mask = torch.arange(K_max, device=device) < (A.offsets[1:] - A.offsets[:-1])[:, None]
+    obs_mask = torch.arange(N_max, device=device) < (q.offsets[1:] - q.offsets[:-1])[:, None]
     q_pad = torch.zeros(F, N_max, 3, dtype=dtype, device=device)
     q_pad[qf, qn] = q.values.to(dtype)
-    obs_mask = torch.zeros(F, N_max, dtype=torch.bool, device=device)
-    obs_mask[qf, qn] = True
-    w_pad = torch.zeros(F, N_max, dtype=dtype, device=device)
-    w_pad[qf, qn] = weights.values.to(dtype) if weights is not None else 1.0
     use_soft = weights is not None
+    if use_soft:
+        w_pad = torch.zeros(F, N_max, dtype=dtype, device=device)
+        w_pad[qf, qn] = weights.values.to(dtype)
+    else:
+        w_pad = obs_mask.to(dtype)
 
     omega = torch.zeros(F, K_max, 3, dtype=dtype, device=device, requires_grad=True)
     optim = torch.optim.Adam([omega], lr=params.lr)
