@@ -13,6 +13,7 @@ pub mod cap_peaks;
 pub mod select_seed_peaks;
 pub mod filter_blobs;
 pub mod smooth_logits;
+pub mod mask_constants;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     candidates::register(m)?;
@@ -25,5 +26,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     select_seed_peaks::register(m)?;
     filter_blobs::register(m)?;
     smooth_logits::register(m)?;
+    mask_constants::register(m)?;
     Ok(())
 }

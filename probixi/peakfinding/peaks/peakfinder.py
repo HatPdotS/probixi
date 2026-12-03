@@ -21,11 +21,8 @@ from .blobs import (
 )
 from .neighborhood import (
     LOCAL_BG_CLIP_K,
-    annulus_count,
     gaussian_kernel_2d,
     local_mean_var,
-    mask_denominator,
-    matched_filter_denominator,
     matched_filter_z,
     smooth_logits,
     smooth_logits_batch,
@@ -374,19 +371,25 @@ class PeakFinder:
         # denominators and annulus count depend only on the mask
         mkey = self.noise._mask_version
         if self._den_key != mkey or self._smooth_den is None:
-            self._smooth_den = mask_denominator(cache["mask"], self._kernel)
+            from ...steps.mask_constants import STEP as MASK_CONSTANTS
+            from ...steps.mask_constants import Params, dtype_name
+
+            # the setup step mask_constants: every constant of this mask in one call
+            annulus = (self.local_inner_radius, self.local_outer_radius)
+            c = MASK_CONSTANTS(
+                cache["mask"],
+                self._kernel,
+                tuple(self._mf_kernels) if self.matched_filter else (),
+                Params(
+                    annulus if self.local_background else None,
+                    dtype_name(self._kernel.dtype),
+                ),
+            )
+            self._smooth_den = c.smooth_den
             if self.matched_filter:
-                self._mf_bank_den = [
-                    matched_filter_denominator(cache["mask"], k)
-                    for k in self._mf_kernels
-                ]
+                self._mf_bank_den = list(c.mf_den.unbind(0))
             if self.local_background:
-                self._annulus_count = annulus_count(
-                    cache["mask"],
-                    self.local_inner_radius,
-                    self.local_outer_radius,
-                    dtype=self._kernel.dtype,
-                )
+                self._annulus_count = c.count
             self._den_key = mkey
         return cache
 

@@ -98,11 +98,12 @@ def _box_sum(x: Tensor, radius: int) -> Tensor:
 def annulus_count(
     mask: Tensor, inner_radius: int, outer_radius: int, dtype: torch.dtype
 ) -> Tensor:
-    # per-pixel valid-pixel count over the (outer minus inner) box annulus
-    m = mask.to(dtype)
-    co = _box_sum(m, outer_radius)
-    ci = _box_sum(m, inner_radius) if inner_radius >= 1 else torch.zeros_like(co)
-    return (co - ci).clamp_min(1.0)
+    # per-pixel valid-pixel count over the (outer minus inner) box annulus:
+    # the step mask_constants (probixi/steps/mask_constants), in the old signature
+    from ...steps.mask_constants import STEP, Params, dtype_name
+
+    params = Params((inner_radius, outer_radius), dtype_name(dtype))
+    return STEP(mask, None, (), params).count
 
 
 @torch.no_grad()
@@ -164,26 +165,21 @@ def matched_filter_z(
 
 @torch.no_grad()
 def matched_filter_denominator(mask: Tensor, kernel: Tensor) -> Tensor:
-    # Per-pixel valid kernel energy sum(u^2 * mask)
-    u = kernel / kernel.norm().clamp_min(1e-12)
-    kH, kW = u.shape
-    pad = (kW // 2, kW // 2, kH // 2, kH // 2)
-    m = mask.to(u).view(1, 1, *mask.shape)
-    return F.conv2d(F.pad(m, pad), (u * u).view(1, 1, kH, kW)).reshape(mask.shape)
+    # Per-pixel valid kernel energy sum(u^2 * mask): the step mask_constants
+    from ...steps.mask_constants import STEP, Params, dtype_name
+
+    return STEP(mask, None, (kernel,), Params(None, dtype_name(kernel.dtype))).mf_den[0]
 
 
 @torch.no_grad()
 def mask_denominator(mask: Tensor, kernel: Tensor) -> Tensor:
-    # Per-pixel kernel weight on valid pixels, the normaliser of smooth_logits
+    # Per-pixel kernel weight on valid pixels, the normaliser of smooth_logits:
+    # the step mask_constants
+    from ...steps.mask_constants import STEP, Params, dtype_name
+
     if kernel.ndim != 2:
         raise ValueError("kernel must be 2D")
-    kH, kW = kernel.shape
-    pad = (kW // 2, kW // 2, kH // 2, kH // 2)
-    k = kernel.view(1, 1, kH, kW)
-    m = mask.to(kernel).view(1, 1, *mask.shape)
-    return (
-        F.conv2d(F.pad(m, pad, mode="reflect"), k).reshape(mask.shape).clamp_min(1e-12)
-    )
+    return STEP(mask, kernel, (), Params(None, dtype_name(kernel.dtype))).smooth_den
 
 
 @torch.no_grad()
