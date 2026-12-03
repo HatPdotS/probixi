@@ -560,27 +560,26 @@ class FrameRadialNoise(NoiseModel):
     @torch.no_grad()
     def _frame_models(self, x: Tensor):
         # x (B, P) -> each frame's mean and variance (B, P), ring profile, level
-        # against the reference profile and that level's Poisson uncertainty
+        # against the reference profile and that level's Poisson uncertainty:
+        # the frame_background step on the file model (probixi/steps/frame_background)
+        from ...steps.frame_background import STEP, Params
+
         p = self._radial
-        s, read, G, bins = p["s"], p["read"], p["gain"], p["bins"]
-        w = self.valid_mask.reshape(-1)
-        prof = self._ring_fit(x, p, w, iters=FRAME_STEPS, full=False)[0]
-        # a ring without enough pixels takes the reference shape at the frame's level
-        good = p["good"]
-        ref = self._reference_profile.to(prof)
-        info = p["ring_info"].to(prof) * good
-        level = (prof * info).sum(1) / (ref * info).sum().clamp_min(1e-30)
-        prof = torch.where(good, prof, ref * level[:, None])
-        prior = s * prof[:, bins]
-        var = (read + G * prior.clamp_min(0.0)).clamp_min(1e-12)
-        H, W = self.valid_mask.shape
-        ell, _ = self._local(
-            (x - prior).view(-1, H, W), self.valid_mask, var.sqrt().view(-1, H, W)
+        return STEP(
+            x,
+            p["s"],
+            p["read"],
+            p["gain"],
+            p["bins"],
+            p["n_bins"],
+            p["cap"],
+            p["good"],
+            p["ring_info"],
+            p["weight"],
+            self._reference_profile,
+            self.valid_mask,
+            Params(FRAME_STEPS, HUBER_K, CLIP_K, LOCAL_INNER, LOCAL_OUTER),
         )
-        mean = prior + p["weight"] * ell.flatten(1)
-        photons = (prior * w).sum(1) / G if G > 0 else torch.zeros_like(level)
-        sigma = torch.where(photons > 0, level / photons.clamp_min(1e-30).sqrt(), 0.0)
-        return mean, var, prof, level, sigma
 
     @torch.no_grad()
     def prepare(self, batch: Tensor, views):

@@ -9,4 +9,5 @@ STEPS = {
     "project": "probixi.steps.project",
     "refine_orientations": "probixi.steps.refine_orientations",
     "pair_cc": "probixi.steps.pair_cc",
+    "frame_background": "probixi.steps.frame_background",
 }
