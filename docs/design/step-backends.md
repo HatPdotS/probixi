@@ -552,8 +552,9 @@ Phases on this branch:
     torch reference on the device. Until then it stays on `select`, because its
     host NumPy path runs for inputs on any device, which the contract does not
     allow.
-  - `pair_cc` reads its longest run on the host in both implementations (one
-    sync per call, once per merge); fixed when the step is next changed.
+  - `pair_cc` read its longest run on the host in both implementations (one
+    sync per call, once per merge); fixed with its Rust kernel (no sync, float64
+    sums on every backend).
   - Gate: the stream database of a 1000-frame bR file and a PAL file matches
     `main`'s as closely as two runs of `main` do (`bench/pure/stream_main.py`,
     `main`'s CLI with `max_lattices` 3; baselines `bench/pure/db/main_*`), and

@@ -4,8 +4,10 @@
 use pyo3::prelude::*;
 
 pub mod lift;
+pub mod pair_cc;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     lift::register(m)?;
+    pair_cc::register(m)?;
     Ok(())
 }

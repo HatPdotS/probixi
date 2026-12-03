@@ -3,17 +3,25 @@
 ``pair_cc(offsets, keys_a, vals_a, groups_a, keys_b, vals_b, partners, params)
 -> Out(cc, novl)``
 
-- ``offsets`` (n + 1,): crystal ``i``'s reflections are
-  ``keys[offsets[i]:offsets[i + 1]]``, sorted by key (packed hkl).
+- ``offsets`` (n + 1,) int32/int64: crystal ``i``'s reflections are rows
+  ``offsets[i]:offsets[i + 1]`` of both sides, sorted by key (ASU slot or
+  packed hkl). Rows outside every run are ignored.
 - ``keys_a``, ``vals_a``, ``groups_a``: the crystals' reflections as seen
-  (``groups_a``: resolution group of each); ``keys_b``, ``vals_b``: the
-  partners' reflections.
-- ``partners`` (n, C): C partner crystals per crystal.
-- ``cc`` (n, C) float32: the mean over groups of the Pearson CC on shared
-  reflections; ``novl`` (n, C) int32: the shared reflections.
+  (``groups_a``: resolution group of each; a group outside
+  ``0..n_groups - 1`` masks the reflection); ``keys_b``, ``vals_b``: the
+  partners' reflections. Keys and groups int32/int64, values float32/float64.
+- ``partners`` (n, C) int32/int64: C partner crystals per crystal.
+- ``cc`` (n, C), the values' dtype: the mean over the ``n_groups`` groups of
+  the Pearson CC on shared reflections (a key of crystal ``i`` matches the
+  first equal key of partner ``j``'s run); a group with fewer than two shared
+  reflections, or no spread on either side, adds 0. ``novl`` (n, C) int32: the
+  shared reflections over all groups.
 
-Both implementations read the longest run on the host (one sync per call); this
-step runs once per merge, in the ambiguity resolution.
+Items are crystals. Sums are float64 on every backend (float32 for the
+reference on MPS). No backend reads anything on the host: run lengths bound
+nothing, the reference walks the (reflection, partner) grid in chunks sized
+by shapes, and each kernel finds its own search depth per run. This step runs
+once per merge, in the ambiguity resolution (``probixi.ambigator``).
 """
 
 from __future__ import annotations
@@ -39,7 +47,7 @@ class Out(NamedTuple):
 STEP = Step(
     "pair_cc",
     reference="probixi.steps.pair_cc.reference:pair_cc",
-    backends={"triton": "probixi.steps.pair_cc.triton"},
+    backends={"triton": "probixi.steps.pair_cc.triton", "rust": "probixi.steps.pair_cc.rust"},
     items="crystals",
     compare=dict(cc=Close(), novl=Exact()),
 )
