@@ -1,0 +1,21 @@
+[package]
+name = "probixi-native"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "CPU kernels of probixi's pipeline steps"
+publish = false
+
+[lib]
+name = "probixi_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+# the versions torchsx-native builds with, already in the workspace's cargo cache
+pyo3 = { version = "0.29", features = ["abi3-py310"] }
+numpy = "0.29"
+rayon = "1.12"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

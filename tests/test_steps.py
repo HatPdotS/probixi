@@ -301,10 +301,12 @@ def test_capture_saves_every_nth_call(tmp_path):
     files = sorted((tmp_path / "lift").glob("*.pt"))
     assert len(files) == 2
     rec = torch.load(files[0], weights_only=False)
-    assert rec["step"] == "lift" and rec["backend"] == "reference"
+    assert rec["step"] == "lift" and rec["backend"] in ("reference", "rust")
     out = steps.get("lift").run("reference", *rec["args"], **rec["kwargs"])
     assert torch.equal(out.q, rec["out"].q)
-    assert steps.replay(str(tmp_path), "lift", device="cpu") == {}  # no CPU kernel to replay
+    # on a machine without probixi_native the CPU kernel is refused, never run
+    replayed = steps.replay(str(tmp_path), "lift", device="cpu")
+    assert all(r["calls"] == 0 or k == "rust" for k, r in replayed.items())
 
 
 def test_compare_reports_errors_as_fractions_of_the_tolerance():
@@ -340,7 +342,7 @@ def test_check_stops_a_run_when_a_registered_kernel_is_unavailable():
         with use_backends(fallback="error"), pytest.raises(FallbackError):
             steps.check(torch.device("cuda"))
     with use_backends(fallback="error"):
-        steps.check(torch.device("cpu"))  # no CPU kernel is registered: nothing to miss
+        steps.check(torch.device("mps"))  # no MPS kernel is registered: nothing to miss
 
 
 def test_cli_backends_report(monkeypatch):
@@ -390,7 +392,9 @@ def test_index_stream_stats_carry_the_step_counters(monkeypatch):
     p.indexer = SimpleNamespace(index_frame_stream=index)
     stream = p.index_frame_stream((torch.zeros((1, 1)) for _ in range(4)), batch_size=2)
     assert len(list(stream)) == 4
-    assert stream.stats.steps["calls"]["lift/reference"] == dict(calls=4, items=12, seconds=0.0)
+    calls = stream.stats.steps["calls"]
+    lifts = [v for k, v in calls.items() if k.startswith("lift/")]  # reference, or Rust where built
+    assert len(lifts) == 1 and lifts[0] == dict(calls=4, items=12, seconds=0.0)
 
 
 # -- the phase A steps: kernel against reference, on CUDA -------------------------------------
@@ -472,3 +476,30 @@ def test_pair_cc_kernel_matches_the_reference():
 
     res = compare(s.run("reference", *args), s.run("triton", *args), s.compare)
     assert res["novl"]["failed"] == 0 and res["cc"]["failed"] == 0, res
+
+
+# -- the Rust (CPU) kernels: built by bin/wt gpu on merlin, absent on a laptop without Rust --
+
+NATIVE = __import__("probixi.steps._native", fromlist=["why_not"]).why_not() is None
+
+
+@pytest.mark.skipif(not NATIVE, reason="probixi_native is not built")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("panels", [False, True])
+def test_lift_rust_matches_the_reference(dtype, panels):
+    from probixi.steps._capture import compare
+
+    consts = torch.tensor([512.0, 520.0, 75e-6 * 1e10, 0.12 * 1e10, 1.03], dtype=dtype)
+    bases = (
+        torch.tensor([[0, 511, 0, 1029, -515.0, -520.0, 1.0, 0.0, 0.0, 1.0],
+                      [512, 1023, 0, 1029, -515.0, 5.0, 1.0, 0.0, 0.0, 1.0]], dtype=dtype)
+        if panels else torch.empty((0, 10), dtype=dtype)
+    )
+    gen = torch.Generator().manual_seed(3)
+    pos = (torch.rand((20000, 2), generator=gen, dtype=dtype) * torch.tensor([1100.0, 1100.0], dtype=dtype)) - 30.0
+    lift = steps.get("lift")
+    res = compare(lift.run("reference", pos, bases, consts), lift.run("rust", pos, bases, consts), lift.compare)
+    assert res["q"]["failed"] == 0, res
+    with use_env(Env(native=None)):
+        lift(pos, bases, consts)
+    assert "lift/rust" in steps.counters()["calls"]
