@@ -4,8 +4,10 @@
 use pyo3::prelude::*;
 
 pub mod lift;
+pub mod local_mean_var;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     lift::register(m)?;
+    local_mean_var::register(m)?;
     Ok(())
 }

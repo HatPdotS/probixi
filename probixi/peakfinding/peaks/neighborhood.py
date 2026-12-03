@@ -114,28 +114,12 @@ def local_mean_var(
     count: Optional[Tensor] = None,
     clip_hi: Optional[Tensor] = None,
 ) -> tuple[Tensor, Tensor]:
-    # Masked mean, var of min(residual, clip_hi) over inner < |offset|_inf <= outer
-    m = mask.to(residual.dtype)
-    if clip_hi is not None:
-        residual = torch.minimum(residual, clip_hi.to(residual.dtype))
-    rm = residual * m
-    rm2 = residual * rm
-    so = _box_sum(rm, outer_radius)
-    s2o = _box_sum(rm2, outer_radius)
-    if inner_radius >= 1:
-        si = _box_sum(rm, inner_radius)
-        s2i = _box_sum(rm2, inner_radius)
-    else:
-        si = torch.zeros_like(so)
-        s2i = torch.zeros_like(s2o)
-    if count is None:
-        co = _box_sum(m, outer_radius)
-        ci = _box_sum(m, inner_radius) if inner_radius >= 1 else torch.zeros_like(co)
-        count = (co - ci).clamp_min(1.0)
-    mean = (so - si) / count
-    ex2 = (s2o - s2i) / count
-    var = (ex2 - mean * mean).clamp_min(0.0)
-    return mean, var
+    # Masked mean, var of min(residual, clip_hi) over inner < |offset|_inf <= outer:
+    # the local_mean_var step (probixi/steps/local_mean_var), in the old signature
+    from ...steps.local_mean_var import STEP, Params
+
+    out = STEP(residual, mask, count, clip_hi, Params(inner_radius, outer_radius))
+    return out.mean, out.var
 
 
 @torch.no_grad()

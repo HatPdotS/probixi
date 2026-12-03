@@ -9,6 +9,7 @@ import torch
 from torch import Tensor
 
 from ...kernels import select, tensor_key
+from ...steps.local_mean_var import STEP as local_mean_var, Params as LocalParams
 from ..noise.model import NoiseModel
 from .blobs import (
     BlobStats,
@@ -23,7 +24,6 @@ from .neighborhood import (
     LOCAL_BG_CLIP_K,
     annulus_count,
     gaussian_kernel_2d,
-    local_mean_var,
     mask_denominator,
     matched_filter_denominator,
     matched_filter_z,
@@ -429,10 +429,9 @@ class PeakFinder:
         local_mean, local_var = local_mean_var(
             frame - mean0,
             pred["mask"],
-            self.local_inner_radius,
-            self.local_outer_radius,
-            count=self._annulus_count,
-            clip_hi=LOCAL_BG_CLIP_K * var0.sqrt(),
+            self._annulus_count,
+            LOCAL_BG_CLIP_K * var0.sqrt(),
+            LocalParams(self.local_inner_radius, self.local_outer_radius),
         )
         mean_eff = mean0 + local_mean
         if flux:
