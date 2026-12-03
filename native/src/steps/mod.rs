@@ -3,6 +3,7 @@
 
 use pyo3::prelude::*;
 
+pub mod candidates;
 pub mod lift;
 pub mod project;
 pub mod pair_cc;
@@ -12,6 +13,7 @@ pub mod cap_peaks;
 pub mod select_seed_peaks;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    candidates::register(m)?;
     lift::register(m)?;
     project::register(m)?;
     pair_cc::register(m)?;

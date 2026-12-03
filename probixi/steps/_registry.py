@@ -13,4 +13,7 @@ STEPS = {
     "cell_check": "probixi.steps.cell_check",
     "cap_peaks": "probixi.steps.cap_peaks",
     "select_seed_peaks": "probixi.steps.select_seed_peaks",
+    "rank": "probixi.steps.rank",
+    "take": "probixi.steps.take",
+    "first_pass": "probixi.steps.first_pass",
 }
