@@ -18,7 +18,8 @@ The pure form of ``peakfinding.peaks.blobs.filter_blobs`` with its
   1)))``, the area where a Gaussian of height R exceeds T, and ``size`` is
   compared with it in that dtype; otherwise it is ``size_max`` and the
   comparison is between integers. NaN stays NaN, so a blob with a NaN
-  response, eccentricity or peakedness is dropped.
+  eccentricity or peakedness, or a NaN response under the footprint cap, is
+  dropped.
 
 Items are blobs. Elementwise, no host sync. The reference and both kernels
 compute in the dtype of the float inputs (float32 or float64). On CUDA the
