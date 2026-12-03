@@ -6,7 +6,7 @@
   looping over the frame in blocks of BLOCK_I: that count is its rank, and the
   candidate is written there. The frame's rmsd maximum comes first, by the same
   loop. The score follows the reference operation by operation in the dtype
-  of the inputs, with IEEE division (``div_rn``) and no fused multiply-add, so
+  of the inputs, with division rounded to nearest and no fused multiply-add, so
   the order is the reference's exactly.
 - ``take``: one element of ``(F, count)`` per lane.
 - ``first_pass``: BLOCK_F frames per program, looping over the columns in
@@ -42,12 +42,19 @@ def _float(bits, F64: tl.constexpr):
 
 
 @triton.jit
-def _score(SOFT, RMSD, VALID, offs, live, denom):
-    # soft - rmsd / denom where valid, else -inf; the validity mask too
+def _score(SOFT, RMSD, VALID, offs, live, denom, F64: tl.constexpr):
+    # soft - rmsd / denom where valid, else -inf; the validity mask too. Division
+    # rounded to nearest: div_rn in float32 (``/`` is approximate there), ``/``
+    # in float64 (div.rn.f64)
     s = tl.load(SOFT + offs, mask=live, other=0.0)
     r = tl.load(RMSD + offs, mask=live, other=0.0)
     v = tl.load(VALID + offs, mask=live, other=0) != 0
-    x = s - tl.div_rn(r, tl.zeros_like(r) + denom)
+    d = tl.zeros_like(r) + denom
+    if F64:
+        q = r / d
+    else:
+        q = tl.div_rn(r, d)
+    x = s - q
     return tl.where(v, x, float("-inf")), v
 
 
@@ -96,7 +103,7 @@ def rank_kernel(
 
         j = jb * BLOCK_J + tl.arange(0, BLOCK_J)
         jlive = j < K64
-        sj, vj = _score(SOFT, RMSD, VALID, base + j, jlive, denom)
+        sj, vj = _score(SOFT, RMSD, VALID, base + j, jlive, denom, F64)
         nj = tl.load(NIDX + base + j, mask=jlive, other=0)
         ej = (vj & (nj >= min_indexed)).to(tl.int32)
         sj_nan = sj != sj
@@ -106,7 +113,7 @@ def rank_kernel(
         for i0 in range(0, K64, BLOCK_I):
             i = i0 + tl.arange(0, BLOCK_I)
             ilive = i < K64
-            si, vi = _score(SOFT, RMSD, VALID, base + i, ilive, denom)
+            si, vi = _score(SOFT, RMSD, VALID, base + i, ilive, denom, F64)
             ni = tl.load(NIDX + base + i, mask=ilive, other=0)
             ei = (vi & (ni >= min_indexed) & ilive).to(tl.int32)
             nel += ei.to(tl.int64)
