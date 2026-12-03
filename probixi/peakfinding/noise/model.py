@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import weakref
 from typing import Iterable, Literal, Optional
 
 import torch
@@ -313,9 +314,24 @@ class NoiseModel(nn.Module):
             self._flag_maps = maps
         return maps
 
+    def remember_cleaned(self, frames: Iterable[Tensor], ok: Iterable[Tensor]) -> None:
+        """Frames cleaned at load (the step clean_frames) and their per-frame masks:
+        :meth:`clean` returns each one's mask instead of testing the flags again,
+        since its missing pixels already hold the fill. Kept until the next call."""
+        self._cleaned = [(weakref.ref(f), k) for f, k in zip(frames, ok)]
+
+    def _cleaned_ok(self, frame: Tensor) -> Optional[Tensor]:
+        for ref, ok in getattr(self, "_cleaned", ()):
+            if ref() is frame:
+                return ok
+        return None
+
     @torch.no_grad()
     def clean(self, frame: Tensor) -> tuple[Tensor, Optional[Tensor]]:
         self.observe(frame)
+        known = self._cleaned_ok(frame)
+        if known is not None:  # cleaned at load: filled, and this is its mask
+            return frame, known
         if not self.value_flags:
             return frame, None
         frame = frame.to(self.pixel.mean_)

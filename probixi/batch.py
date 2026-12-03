@@ -240,8 +240,7 @@ class BatchProbixi(Probixi):
                 "batch mode reads frames of the current file only"
             ) from None
         for s in range(0, len(idx), DECODE_BATCH):
-            frames = self._clean(self._current.decode(idx[s : s + DECODE_BATCH]))
-            yield from self._prepared(frames)
+            yield from self._prepared(*self._clean(self._current.decode(idx[s : s + DECODE_BATCH])))
 
     def fit_noise(self, frames) -> "BatchProbixi":
         self.batch_fit = fit_batch(self.noise, self._current, self.dtype)
@@ -253,17 +252,20 @@ class BatchProbixi(Probixi):
         """Frames ``lo:hi`` of the current file, decoded on the device."""
         hi = self._current.n_frames if hi is None else hi
         for s in range(lo, hi, DECODE_BATCH):
-            frames = self._clean(self._current.decode(range(s, min(s + DECODE_BATCH, hi))))
-            yield from self._prepared(frames)
+            yield from self._prepared(*self._clean(self._current.decode(range(s, min(s + DECODE_BATCH, hi)))))
 
-    def _clean(self, frames: torch.Tensor) -> torch.Tensor:
+    def _clean(self, frames: torch.Tensor) -> Cleaned:
         # the data cleaning step at load, with the current file's fill
         noise = self._noise
-        return clean(noise, frames, self.dtype, noise.frame_fill if noise is not None else None).frames
+        return clean(noise, frames, self.dtype, noise.frame_fill if noise is not None else None)
 
-    def _prepared(self, frames: torch.Tensor):
-        # the stack's frames, their per-frame noise models fitted together
+    def _prepared(self, frames: torch.Tensor, ok: Optional[torch.Tensor] = None):
+        # the stack's frames, their per-frame noise models fitted together; each
+        # frame's mask from the cleaning step goes with it to peak extraction and
+        # integration (NoiseModel.clean)
         views = frames.unbind(0)
+        if ok is not None and self._noise is not None:
+            self._noise.remember_cleaned(views, ok.unbind(0))
         if isinstance(self._noise, FrameRadialNoise) and self._noise.per_frame:
             means, variances = self._noise.prepare(frames, views)
             if self._finder is not None:

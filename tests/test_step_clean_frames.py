@@ -165,3 +165,60 @@ def test_fit_batch_reference_level_ignores_missing_values():
     assert torch.equal(clean[~hit], sentinel[~hit])
     assert (sentinel[hit] - clean[hit]).abs().max() < 5.0
     assert float(sentinel.min()) > 0.0
+
+
+def test_clean_returns_the_load_mask_of_a_cleaned_frame():
+    # a frame cleaned at load keeps its mask: NoiseModel.clean returns it and the
+    # frame as it is (filled), instead of testing the flags on the filled values
+    from probixi.peakfinding.noise.model import NoiseModel
+
+    flags = [(slice(None), slice(None), "flag_lessthan", -30000)]
+    noise = NoiseModel((8, 9), mode="online", value_flags=flags)
+    stack = torch.full((2, 8, 9), 5.0)
+    ok = torch.ones((2, 8, 9), dtype=torch.bool)
+    ok[1, 2:4, 3] = False
+    views = stack.unbind(0)
+    noise.remember_cleaned(views, ok.unbind(0))
+    frame, mask = noise.clean(views[1])
+    assert frame is views[1] and torch.equal(mask, ok[1])
+    # a frame that was not cleaned at load is tested on its values, as before
+    raw = torch.full((8, 9), 5.0)
+    raw[0, 0] = -32768
+    _, tested = noise.clean(raw)
+    assert not tested[0, 0] and tested.sum() == 8 * 9 - 1
+
+
+def test_missing_pixels_reach_peak_extraction_as_invalid():
+    # through the batched pipeline's _prepared and the peak stream: each
+    # PeakResult's mask (what integration reads as pixel_valid) leaves out the
+    # pixels the cleaning step marked missing in that frame
+    import types
+
+    import sim
+    from probixi.batch import BatchProbixi, clean
+    from probixi.peakfinding.noise.calibrate import calibrate_noise
+    from probixi.peakfinding.peaks.peakfinder import PeakFinder
+    from probixi.peakfinding.noise.model import NoiseModel
+
+    shape = (96, 96)
+    flags = [(slice(None), slice(None), "flag_lessthan", -30000)]
+    seed = sim.simulate_noise_frames(shape, 20, background=100.0, noise_sigma=10.0, seed=5)
+    noise = NoiseModel(shape, mode="online", value_flags=flags)
+    calibrate_noise(noise, [torch.from_numpy(f) for f in seed])
+    finder = PeakFinder(noise)
+    import numpy as np
+
+    spots = np.array([[60.0, 60.0], [70.0, 20.0], [40.0, 80.0]])
+    raw = torch.stack([
+        torch.from_numpy(sim.render_frame(shape, spots, [6000.0] * 3, background=100.0, noise_sigma=10.0, seed=6 + k)).float()
+        for k in range(3)
+    ])
+    raw[1, 10:20, 30:40] = -32768
+    cleaned = clean(noise, raw, torch.float32, torch.full(shape, 100.0))
+    host = types.SimpleNamespace(_noise=noise, _finder=None)
+    views = BatchProbixi._prepared(host, cleaned.frames, cleaned.ok)
+    results = list(finder.peak_stream(list(views)))
+    assert not results[1].valid_mask[10:20, 30:40].any()
+    assert results[0].valid_mask[10:20, 30:40].all() and results[2].valid_mask[10:20, 30:40].all()
+    # and the filled pixels are not taken for signal
+    assert cleaned.frames[1, 10:20, 30:40].eq(100.0).all()
