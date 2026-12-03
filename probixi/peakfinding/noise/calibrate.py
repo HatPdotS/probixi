@@ -11,10 +11,10 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from ...steps.local_mean_var import STEP as local_mean_var, Params as LocalParams
 from ..peaks.neighborhood import (
     LOCAL_BG_CLIP_K,
     gaussian_kernel_2d,
-    local_mean_var,
     matched_filter_z,
 )
 
@@ -330,13 +330,12 @@ def background_fluctuation_ratio(
     ratios = []
     for f in islice(frames, max_frames):
         f = f.to(dtype=mu.dtype, device=mu.device)
-        _, lv = local_mean_var(
+        lv = local_mean_var(
             f - mu,
             mask,
-            local_inner_radius,
-            local_outer_radius,
             clip_hi=LOCAL_BG_CLIP_K * var.sqrt(),
-        )
+            params=LocalParams(local_inner_radius, local_outer_radius),
+        ).var
         ok = bright & (lv > 0)
         if ok.any():
             ratios.append((var[ok] / lv[ok]).median())
@@ -568,9 +567,8 @@ def calibrate_threshold(
         lm, lv = local_mean_var(
             f - mu,
             mask,
-            local_inner_radius,
-            local_outer_radius,
             clip_hi=LOCAL_BG_CLIP_K * var.sqrt(),
+            params=LocalParams(local_inner_radius, local_outer_radius),
         )
         mean_eff = mu + lm
         if flux_variance:

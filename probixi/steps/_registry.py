@@ -19,4 +19,5 @@ STEPS = {
     "filter_blobs": "probixi.steps.filter_blobs",
     "smooth_logits": "probixi.steps.smooth_logits",
     "mask_constants": "probixi.steps.mask_constants",
+    "local_mean_var": "probixi.steps.local_mean_var",
 }
