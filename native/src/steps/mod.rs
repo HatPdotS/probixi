@@ -4,8 +4,10 @@
 use pyo3::prelude::*;
 
 pub mod lift;
+pub mod project;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     lift::register(m)?;
+    project::register(m)?;
     Ok(())
 }

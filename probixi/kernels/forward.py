@@ -49,7 +49,8 @@ def lift_kernel(POS, BASES, CONST, OUT, N, P, BLOCK: tl.constexpr):
 
 @triton.jit(do_not_specialize=["N", "P"])
 def project_kernel(Q, BASES, CONST, OUT, N, P, BLOCK: tl.constexpr):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    # int64 offsets: i * 3 overflows int32 beyond 715M reflections
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     valid = i < N
     pix = tl.load(CONST + 2)
     inv_lambda = tl.div_rn(1.0, tl.load(CONST + 4))
