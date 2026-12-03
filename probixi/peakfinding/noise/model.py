@@ -288,8 +288,19 @@ class NoiseModel(nn.Module):
             and p.M2_.is_contiguous()
         )
 
+    #: True for a model whose prediction depends on the frame being scored
+    per_frame = False
+
+    def observe(self, frame: Tensor) -> None:
+        """Adapt the prediction to ``frame`` before it is scored.
+
+        :meth:`clean` calls it on every frame. The running model's prediction does
+        not depend on the frame; a per-frame model overrides this.
+        """
+
     @torch.no_grad()
     def clean(self, frame: Tensor) -> tuple[Tensor, Optional[Tensor]]:
+        self.observe(frame)
         if not self.value_flags:
             return frame, None
         frame = frame.to(self.pixel.mean_)
