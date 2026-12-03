@@ -3,7 +3,6 @@
 
 use pyo3::prelude::*;
 
-pub mod candidates;
 pub mod lift;
 pub mod project;
 pub mod pair_cc;
@@ -16,9 +15,9 @@ pub mod smooth_logits;
 pub mod mask_constants;
 pub mod local_mean_var;
 pub mod matched_filter;
+pub mod candidates;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    candidates::register(m)?;
     lift::register(m)?;
     project::register(m)?;
     pair_cc::register(m)?;
@@ -31,5 +30,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     mask_constants::register(m)?;
     local_mean_var::register(m)?;
     matched_filter::register(m)?;
+    candidates::register(m)?;
     Ok(())
 }
