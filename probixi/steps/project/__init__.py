@@ -6,7 +6,8 @@
 - ``xy`` (N, 2): (row, col) in pixels where ``S = lambda q + s0`` meets the
   detector plane; NaN on no panel when there are panels.
 
-Items are reflections. The Triton kernel takes float32 only.
+Items are reflections. The reference and the Rust kernel compute in the dtype
+of their inputs (float32 or float64); the Triton kernel takes float32 only.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ class Out(NamedTuple):
 STEP = Step(
     "project",
     reference="probixi.steps.project.reference:project",
-    backends={"triton": "probixi.steps.project.triton"},
+    backends={"triton": "probixi.steps.project.triton", "rust": "probixi.steps.project.rust"},
     items="reflections",
     item_args=("q",),
     compare=dict(xy=Close()),
