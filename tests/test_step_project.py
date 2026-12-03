@@ -116,14 +116,20 @@ def _close(ref: torch.Tensor, out: torch.Tensor, what) -> dict:
     return res
 
 
-def _check(ref: torch.Tensor, out: torch.Tensor, n_special: int, what) -> float:
+#: the largest error measured per (backend, dtype), as a fraction of the tolerance
+MEASURED: dict = {}
+
+
+def _check(ref: torch.Tensor, out: torch.Tensor, n_special: int, what, key=None) -> float:
     """The bulk as one field; each special reflection on its own, so that its
     extreme values neither set nor escape the bulk's tolerance. Returns the
-    largest error as a fraction of the tolerance."""
+    largest error as a fraction of the tolerance, and keeps it under ``key``."""
     m = len(ref) - n_special
     worst = _close(ref[:m], out[:m], what)["max_of_tol"] if m else 0.0
     for k in range(m, len(ref)):
         worst = max(worst, _close(ref[k : k + 1], out[k : k + 1], (what, SPECIAL[k - m]))["max_of_tol"])
+    if key is not None:
+        MEASURED[key] = max(MEASURED.get(key, 0.0), worst)
     return worst
 
 
@@ -141,7 +147,7 @@ def test_reference_matches_a_per_reflection_oracle(kind):
     # inverse may round to either side: they are the kernels' tests, not this one's
     keep = torch.ones(len(q), dtype=torch.bool)
     keep[n : n + n_corners] = False
-    _check(want[keep], ref[keep], len(SPECIAL), kind)
+    _check(want[keep], ref[keep], len(SPECIAL), kind, key="reference vs oracle, float64")
     assert ref[:n].isfinite().all() if kind == "none" else ref[:n].isnan().any(1).any()
 
 
@@ -192,8 +198,7 @@ def test_rust_matches_the_reference(dtype, kind, n):
     ref = project.run("reference", q, bases, consts).xy
     out = project.run("rust", q, bases, consts).xy
     assert out.dtype == dtype and out.shape == (len(q), 2)
-    worst = _check(ref, out, n_special, (dtype, kind, n))
-    print(f"rust {dtype} {kind} {len(q)} reflections: max error {worst:.3g} of the tolerance")
+    _check(ref, out, n_special, (dtype, kind, n), key=f"rust vs reference, {str(dtype)[6:]}")
 
 
 @pytest.mark.skipif(not RUST, reason="probixi_native has no project_f32")
@@ -208,7 +213,7 @@ def test_rust_takes_millions_of_reflections_on_any_thread_count():
     one = torch.from_numpy(probixi_native.project_f32(*args, 1))
     many = torch.from_numpy(probixi_native.project_f32(*args, 7))
     assert torch.equal(one.isnan(), many.isnan()) and torch.equal(one.nan_to_num(), many.nan_to_num())
-    _check(ref, many, len(SPECIAL), "3M")
+    _check(ref, many, len(SPECIAL), "3M", key="rust vs reference, float32")
 
 
 @pytest.mark.skipif(not RUST, reason="probixi_native has no project_f32")
@@ -222,7 +227,7 @@ def test_rust_takes_strided_inputs_and_refuses_bad_shapes():
     wide = torch.cat([q, q], 1)[:, ::2]  # a strided view
     assert not wide.is_contiguous()
     _check(project.run("reference", wide, bases, consts).xy, project.run("rust", wide, bases, consts).xy,
-           len(SPECIAL), "strided")
+           len(SPECIAL), "strided", key="rust vs reference, float64")
     with pytest.raises(ValueError):
         probixi_native.project_f64(q[:, :2].contiguous().numpy(), bases.numpy(), consts.numpy(), 1)
     with pytest.raises(ValueError):
@@ -265,8 +270,7 @@ def test_triton_matches_the_reference(kind, n):
     ref = project.run("reference", q, bases, consts).xy
     out = project.run("triton", q, bases, consts).xy
     assert out.dtype == torch.float32 and out.shape == (len(q), 2) and out.device == q.device
-    worst = _check(ref, out, n_special, (kind, n))
-    print(f"triton {kind} {len(q)} reflections: max error {worst:.3g} of the tolerance")
+    _check(ref, out, n_special, (kind, n), key="triton vs reference, float32")
 
 
 @pytest.mark.skipif(not CUDA, reason="needs CUDA")
@@ -298,4 +302,11 @@ def test_triton_indexes_past_int32():
     out = steps.get("project").run("triton", q, bases, consts).xy[-len(tail):].clone()
     del q
     ref = steps.get("project").run("reference", tail, bases, consts).xy
-    _check(ref, out, len(SPECIAL), "past int32")
+    _check(ref, out, len(SPECIAL), "past int32", key="triton vs reference, float32, past int32")
+
+
+def test_zz_report_the_measured_errors():
+    # last in the module: one line per comparison above (pytest -rP shows them)
+    for key, worst in sorted(MEASURED.items()):
+        print(f"project {key}: max error {worst:.3g} of the tolerance")
+    assert all(w <= 1 for w in MEASURED.values())
