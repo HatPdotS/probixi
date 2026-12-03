@@ -25,7 +25,7 @@ from probixi import steps
 from probixi.steps import FallbackWarning
 from probixi.steps._capture import compare
 from probixi.steps._native import has
-from probixi.steps.local_mean_var import Params
+from probixi.steps.local_mean_var import Out, Params
 
 CUDA = torch.cuda.is_available()
 WHY_NOT_NATIVE = has("local_mean_var_f32")
@@ -237,7 +237,7 @@ def test_reference_reproduces_the_function_it_replaces(case, dtype):
     inputs = CASES[case](dtype) if case in CASES else _degenerate(case, dtype)
     res, mask, cnt, clip, params = inputs
     before = _before(res, mask, params.inner, params.outer, count=cnt, clip_hi=clip)
-    _check("before", "cpu", dtype, case, inputs, out=type(STEP.run("reference", *inputs))(*before))
+    _check("before", "cpu", dtype, case, inputs, out=Out(*before))
 
 
 def test_reference_takes_empty_stacks_and_checks_shapes():
@@ -263,8 +263,8 @@ def test_facade_keeps_the_old_signature():
     res, mask, cnt, clip, params = CASES["typical"](torch.float32)
     mean, var = local_mean_var(res, mask, 4, 9, count=cnt, clip_hi=clip)
     ref = STEP.run("reference", res, mask, cnt, clip, params)
-    assert compare(ref, type(ref)(mean, var), STEP.compare)["mean"]["failed"] == 0
-    assert compare(ref, type(ref)(mean, var), STEP.compare)["var"]["failed"] == 0
+    res = compare(ref, Out(mean, var), STEP.compare)
+    assert res["mean"]["failed"] == 0 and res["var"]["failed"] == 0
     assert any(k.startswith("local_mean_var/") for k in steps.counters()["calls"])
 
 
