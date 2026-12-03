@@ -54,6 +54,8 @@ Items are reflections. Triton takes f32 only.
 Items are frames. Every backend takes every size: the Triton kernel (f32)
 loops over chunks of peaks, the Rust kernel (f32, f64) runs a task per
 candidate. No host sync, given the host sizes of `A` and `q`.
+Backends are compared on the eligible candidates only (`n_indexed ≥
+min_indexed` in either output; step-backends.md §9) and on `history`.
 `indexer.refine.refine_multiframe_known_B` keeps the list form (one
 `RefineResult` per frame, views of the runs).
 

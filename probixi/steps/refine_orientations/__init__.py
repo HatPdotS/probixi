@@ -18,6 +18,12 @@ positive), and once more from the result.
   peaks); ``history`` (F, max_iters), per frame the loss summed over its
   candidates at each step, on the device.
 
+Compared on eligible candidates only (``eligible``): those with at least
+``min_indexed`` inliers in the reference's output or in the backend's, the
+candidates ranking can pick. The rest are never used: their float32 Adam
+trajectories may split at an hkl or inlier tie and are not compared. ``history``
+(all candidates) is compared whole.
+
 Items are frames. Every size is taken by every backend: the Triton kernel loops
 over chunks of peaks (docs/design/step-backends.md §13, A′1). No host sync,
 given host sizes of ``A`` and ``q`` (a ``Ragged`` built from known sizes).
@@ -111,6 +117,68 @@ def unpack(out: Out, n_peaks: Sequence[int]) -> list["RefineResult"]:
     return results
 
 
+def eligible(ref, out, args=(), kwargs=None):
+    """The comparison restricted to eligible candidates (``Step.compare_on``).
+
+    A candidate is compared if it has at least ``params.min_indexed`` inliers
+    in ``ref`` or in ``out``, so a candidate that crosses the threshold in only
+    one of them is compared, and its ``n_indexed`` differs. Takes the step's
+    ``Out`` or the facade's list of ``RefineResult``; per-candidate fields and
+    each candidate's run of ``indexed`` and ``hkl`` are kept, ``history`` is
+    whole. Returns ``(ref, out, compared, total)`` in candidates. Outputs whose
+    candidate counts differ are returned whole (their shapes fail).
+    """
+    import dataclasses
+
+    import torch
+
+    params = (kwargs or {}).get("params")
+    if params is None:
+        params = next((a for a in reversed(args) if isinstance(a, Params)), Params())
+    m = params.min_indexed
+
+    if isinstance(ref, Out):
+        nr, no = ref.n_indexed.values, out.n_indexed.values
+        if nr.shape != no.shape or ref.indexed.values.shape != out.indexed.values.shape:
+            return ref, out, nr.numel(), nr.numel()
+        keep = (nr >= m) | (no.to(nr.device) >= m)
+        # each candidate's run of peaks: N_f = (K_f N_f) / K_f per frame
+        k = torch.tensor(ref.A.host().sizes, dtype=torch.long)
+        kn = torch.tensor(ref.indexed.host().sizes, dtype=torch.long)
+        n = torch.where(k > 0, kn // k.clamp_min(1), 0)
+        runs = torch.repeat_interleave(n, k).to(keep.device)
+        pair = torch.repeat_interleave(keep, runs)
+
+        def cut(o):
+            kp, pp = keep.to(o.A.values.device), pair.to(o.A.values.device)
+            return Out(
+                A=o.A.values[kp],
+                rmsd=o.rmsd.values[kp],
+                n_indexed=o.n_indexed.values[kp],
+                soft_score=o.soft_score.values[kp],
+                indexed=o.indexed.values[pp],
+                hkl=o.hkl.values[pp],
+                history=o.history,
+            )
+
+        return cut(ref), cut(out), int(keep.sum()), keep.numel()
+
+    refs, outs, kept, total = [], [], 0, 0
+    for r, o in zip(ref, out):
+        total += r.n_indexed.numel()
+        if r.n_indexed.shape != o.n_indexed.shape or r.indexed.shape != o.indexed.shape:
+            refs.append(r)
+            outs.append(o)
+            kept += r.n_indexed.numel()
+            continue
+        keep = (r.n_indexed >= m) | (o.n_indexed.to(r.n_indexed.device) >= m)
+        kept += int(keep.sum())
+        fields = ("A", "rmsd", "n_indexed", "soft_score", "indexed", "hkl")
+        refs.append(dataclasses.replace(r, **{f: getattr(r, f)[keep.to(getattr(r, f).device)] for f in fields}))
+        outs.append(dataclasses.replace(o, **{f: getattr(o, f)[keep.to(getattr(o, f).device)] for f in fields}))
+    return refs, outs, kept, total
+
+
 STEP = Step(
     "refine_orientations",
     reference="probixi.steps.refine_orientations.reference:refine_orientations",
@@ -129,4 +197,5 @@ STEP = Step(
         hkl=Exact(),
         history=Close(),
     ),
+    compare_on="probixi.steps.refine_orientations:eligible",
 )

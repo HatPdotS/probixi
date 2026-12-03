@@ -268,3 +268,79 @@ def test_rust_refuses_only_dtype_and_gradients():
     assert rust.accepts(half, *args[1:]).mask is False
     grad = Ragged(A.values.clone().requires_grad_(), A.offsets, A.sizes)
     assert rust.accepts(grad, *args[1:]).mask is False
+
+
+# -- the replay rule: eligible candidates only ---------------------------------
+
+
+def _ineligible_case():
+    # frames whose candidates have from 0 to many inliers: a few peaks, some
+    # candidates far from the true orientation
+    A, q, w = _frames(3, [(6, 12), (5, 4), (4, 30)], spread_deg=0.3)
+    g = torch.Generator().manual_seed(9)
+    A = [torch.cat([a[:2], torch.stack([_rotation(g).to(a) @ x for x in a[2:]])]) if len(a) else a for a in A]
+    params = Params(TOL, 1e-3, 40, 10, 6)
+    args = (*pack(A, q, w), params)
+    return args, STEP.run("reference", *args)
+
+
+def _perturb(out, which, field="A"):
+    # out with the values of the candidates `which` changed in `field`
+    import copy
+
+    o = copy.deepcopy(out)
+    v = getattr(o, field).values
+    v[which] = v[which] + (1.0 if v.is_floating_point() else 1)
+    return o
+
+
+def test_eligible_compares_only_candidates_ranking_can_pick():
+    from probixi.steps._capture import compare_step
+
+    args, ref = _ineligible_case()
+    m = args[-1].min_indexed
+    n = ref.n_indexed.values
+    eligible, ineligible = torch.nonzero(n >= m).flatten(), torch.nonzero(n < m).flatten()
+    assert len(eligible) and len(ineligible), n
+
+    res = compare_step(STEP, ref, ref, args)
+    assert res["_compared"] == dict(rule="subset", n=n.numel(), compared=len(eligible), failed=0)
+    assert all(v["failed"] == 0 for v in res.values())
+    # an ineligible candidate's solution is not compared, an eligible one's is
+    for field in ("A", "rmsd", "soft_score"):
+        assert all(v["failed"] == 0 for v in compare_step(STEP, ref, _perturb(ref, ineligible, field), args).values())
+        assert compare_step(STEP, ref, _perturb(ref, eligible[:1], field), args)[field]["failed"] > 0
+    # each eligible candidate's run of hkl is kept, the others' dropped
+    peaks = [len(x) for x in args[1].runs()]
+    assert res["hkl"]["n"] == 3 * sum(p * int((c >= m).sum()) for p, c in zip(peaks, ref.n_indexed.runs()))
+
+
+def test_eligible_compares_a_candidate_eligible_in_either_output():
+    # crossing min_indexed in one output only is a difference that matters
+    from probixi.steps._capture import compare_step
+
+    args, ref = _ineligible_case()
+    m = args[-1].min_indexed
+    n = ref.n_indexed.values
+    i = int(torch.nonzero(n < m).flatten()[0])
+    out = _perturb(ref, [i], "n_indexed")
+    out.n_indexed.values[i] = m
+    res = compare_step(STEP, ref, out, args)
+    assert res["_compared"]["compared"] == int((n >= m).sum()) + 1
+    assert res["n_indexed"]["failed"] == 1
+
+
+def test_eligible_takes_the_facade_form():
+    # the recorded calls hold lists of RefineResult (the facade's form)
+    from probixi.steps._capture import compare_step
+
+    args, ref = _ineligible_case()
+    m = args[-1].min_indexed
+    n_peaks = [len(x) for x in args[1].runs()]
+    r = unpack(ref, n_peaks)
+    bad = _perturb(ref, torch.nonzero(ref.n_indexed.values < m).flatten(), "A")
+    res = compare_step(STEP, r, unpack(bad, n_peaks), args)
+    assert res["_compared"]["compared"] == int((ref.n_indexed.values >= m).sum())
+    assert all(v["failed"] == 0 for v in res.values()), res
+    worse = _perturb(ref, torch.nonzero(ref.n_indexed.values >= m).flatten()[:1], "A")
+    assert compare_step(STEP, r, unpack(worse, n_peaks), args)["A"]["failed"] > 0
