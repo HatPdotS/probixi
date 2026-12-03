@@ -20,8 +20,9 @@
 
 The peak finder takes ``max`` of ``T`` over the bank. Items are frames;
 admission is all or none (a kernel takes every size). The reference computes
-in the dtype of ``z``; so do the kernels (Triton and Rust: float32 and
-float64).
+in the dtype of ``z``, as shifted multiply-adds rather than cuDNN's
+convolution, which takes TF32 for large float32 inputs on GH200; so do the
+kernels (Triton and Rust: float32 and float64).
 """
 
 from __future__ import annotations

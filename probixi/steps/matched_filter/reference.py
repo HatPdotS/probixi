@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor
 
-from ...peakfinding.peaks.neighborhood import _sep_correlate, _separable_1d
+from ...peakfinding.peaks.neighborhood import _separable_1d
 from . import Out, Params
 
 
@@ -25,15 +26,30 @@ def taps(kernel: Tensor, like: Tensor) -> Tensor:
     return _separable_1d(u)
 
 
+def correlate(x: Tensor, a: Tensor, dim: int) -> Tensor:
+    """Zero-padded correlation of ``x`` with the taps ``a`` along ``dim`` (-2:
+    down the rows, -1: along the columns): ``k`` shifted multiply-adds in the
+    dtype of ``x``. Not a convolution library's: cuDNN rounds float32 to TF32
+    for large inputs (on GH200 the 15-tap filter was 14-22 times the tolerance
+    off), and the result would then depend on a global flag."""
+    k = a.numel()
+    p = k // 2
+    n = x.shape[dim]
+    xp = F.pad(x, (p, p) if dim == -1 else (0, 0, p, p))
+    out = xp.narrow(dim, 0, n) * a[0]
+    for d in range(1, k):
+        out.addcmul_(xp.narrow(dim, d, n), a[d])
+    return out
+
+
 def matched_filter(z: Tensor, kernel: Tensor, mask: Tensor, den: Tensor, params: Params = Params()) -> Out:
     check(z, kernel, mask, den)
     if z.numel() == 0:
         return Out(torch.empty_like(z))
     a = taps(kernel, z)
-    zb = z.reshape(1, 1, *z.shape) if z.ndim == 2 else z.unsqueeze(1)
-    zm = zb * mask.to(z).reshape(1, 1, *mask.shape)
+    zm = z * mask.to(z)
     # rows then columns, zero-padded: sum over the window of u m z
-    num = _sep_correlate(zm, a, "constant").reshape(z.shape)
+    num = correlate(correlate(zm, a, -2), a, -1)
     T = num / den.to(z).clamp_min(1e-12).sqrt()
     if params.scale != 1.0:
         T = T / params.scale

@@ -105,16 +105,31 @@ def test_reference_is_the_dense_correlation(shape, size, sigma, dtype):
         check(dense(*args, scale=scale).to(dtype), T, f"reference vs dense {shape} k{size} {dtype} s{scale}")
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not CUDA, reason="needs CUDA"))])
-def test_reference_is_the_old_function_bit_for_bit(device):
+def test_reference_is_the_old_function_within_tolerance_and_the_facade_is_the_step():
+    # the old function correlated with conv2d; on the CPU that is exact float32
     for shape in [(160, 160), (4, 160, 170)]:
         for size, sigma in BANK:
-            z, k, mask, den = make(shape, size, sigma, device=device)
+            z, k, mask, den = make(shape, size, sigma)
             new = STEP.run("reference", z, k, mask, den, Params()).T
-            assert torch.equal(new, old_matched_filter_z(z, k, mask, den))
+            check(old_matched_filter_z(z, k, mask, den), new, f"reference vs old {shape} k{size}")
             with use_backends("reference"):
                 assert torch.equal(matched_filter_z(z, k, mask, den=den), new)
-                assert torch.equal(matched_filter_z(z, k, mask), old_matched_filter_z(z, k, mask))  # den here
+                assert torch.equal(matched_filter_z(z, k, mask, den=den, zm=z * mask), new)
+                # without den, the facade computes it as the old function did
+                u = k / k.norm()
+                inline = F.conv2d(F.pad(mask.float()[None, None], (size // 2,) * 4), (u * u)[None, None])[0, 0]
+                assert torch.equal(matched_filter_z(z, k, mask), STEP.run("reference", z, k, mask, inline, Params()).T)
+
+
+@pytest.mark.skipif(not CUDA, reason="needs CUDA")
+@pytest.mark.parametrize("size,sigma", BANK)
+def test_reference_and_triton_on_cuda_are_float32_not_tf32(size, sigma):
+    # cuDNN takes TF32 for large float32 convolutions on GH200 (14-22 times the
+    # tolerance for the 15-tap filter); the reference does not convolve with it
+    z, k, mask, den = make((16, 2167, 2070), size, sigma, device="cuda", valid=0.95)
+    exact = STEP.run("reference", z.double(), k, mask, den.double(), Params()).T
+    check(exact.float(), STEP.run("reference", z, k, mask, den, Params()).T, f"cuda reference vs float64 k{size}")
+    check(exact.float(), STEP.run("triton", z, k, mask, den, Params()).T, f"triton vs float64 k{size}")
 
 
 def test_reference_scale_and_stack_and_shapes():
@@ -274,6 +289,6 @@ def test_peakfinder_scores_through_the_step():
     for kern in finder._mf_kernels:
         t = old_matched_filter_z(z, kern, pred["mask"], matched_filter_denominator(pred["mask"], kern))
         expect = t if expect is None else torch.maximum(expect, t)
-    assert torch.equal(scores["mf_max"], expect)
+    check(expect, scores["mf_max"], "PeakFinder.score vs the old matched filter")
     assert batch["mf_max"].shape == (2, 96, 96)
     assert math.isfinite(float(batch["mf_max"].abs().max()))
