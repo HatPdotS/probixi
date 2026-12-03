@@ -35,7 +35,7 @@ def run(A: Tensor, q: Ragged, hkl: Ragged, indexed: Ragged, wavelength: Tensor, 
     A_out, hkl_out, sel_out, rmsd, improved, dead = fn(
         A.detach().to(torch.float64).contiguous().numpy(),
         values.numpy(),
-        q.offsets.contiguous().numpy(),
+        q.offsets.to(torch.int64).contiguous().numpy(),
         hkl.values.to(torch.int64).contiguous().numpy(),
         indexed.values.to(torch.bool).contiguous().numpy(),
         wavelength.to(torch.float64).contiguous().numpy(),
