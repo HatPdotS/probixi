@@ -858,6 +858,7 @@ class Indexer:
             lr=self.refine.lr,
             max_iters=self.refine.max_iters,
             reassign_every=self.refine.reassign_every,
+            min_indexed=self.refine.min_indexed,
             weights_per_frame=[s[4] for s in seeded] if has_weights else None,
         )
 
