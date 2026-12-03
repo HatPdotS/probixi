@@ -243,19 +243,21 @@ def test_kernels_refuse_only_dtypes_and_gradients():
 
 @pytest.mark.parametrize("kind", KERNELS)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-@pytest.mark.parametrize("name", list(PARAMS))
-@pytest.mark.parametrize("response", [True, False])
-def test_kernel_matches_the_reference(kind, dtype, name, response):
-    params = PARAMS[name]
-    worst, ties, n_all = 0.0, 0, 0
-    for n, seed in ((0, 0), (1, 1), (7, 2), (1000, 3), (100_003, 4)):
-        size, ecc, peak, resp = _to(DEVICE[kind], *_blobs(n, seed=seed, dtype=dtype, response=response, params=params))
-        ref = STEP.run("reference", size, ecc, peak, resp, params)
-        out = STEP.run(kind, size, ecc, peak, resp, params)
-        assert out.keep.device == size.device and out.cap.device == size.device
-        err, t = _check(ref, out, size, params, f"{kind} {name} n={n}")
-        worst, ties, n_all = max(worst, err), ties + t, n_all + n
-    print(f"\n{kind} {dtype} {name} response={response}: cap max {worst:.3g} of tol, {ties} ties in {n_all} blobs")
+def test_kernel_matches_the_reference(kind, dtype):
+    # every parameter set, with and without responses, 0 to 100,003 blobs
+    worst, ties, n_all = {}, 0, 0
+    for name, params in PARAMS.items():
+        for response in (True, False):
+            for n, seed in ((0, 0), (1, 1), (7, 2), (1000, 3), (100_003, 4)):
+                x = _to(DEVICE[kind], *_blobs(n, seed=seed, dtype=dtype, response=response, params=params))
+                ref = STEP.run("reference", *x, params)
+                out = STEP.run(kind, *x, params)
+                assert out.keep.device == x[0].device and out.cap.device == x[0].device
+                err, t = _check(ref, out, x[0], params, f"{kind} {name} response={response} n={n}")
+                key = f"{name}{'' if response else '/none'}"
+                worst[key], ties, n_all = max(worst.get(key, 0.0), err), ties + t, n_all + n
+    print(f"\n{kind} {dtype}: {ties} ties in {n_all} blobs; cap max of tol: "
+          + ", ".join(f"{k} {v:.3g}" for k, v in worst.items()))
 
 
 @pytest.mark.parametrize("kind", KERNELS)
