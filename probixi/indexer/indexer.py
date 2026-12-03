@@ -44,6 +44,9 @@ from ..steps.integrate import STEP as integrate_step
 from ..steps.integrate import Params as IntegrateParams
 from ..steps.predict import STEP as predict_step
 from ..steps.predict import Params as PredictParams
+from ..steps.seed import STEP as seed_step
+from ..steps.seed import Params as SeedParams
+from ..steps.seed import count as seed_count
 from .seed import sphere_seed_candidates
 
 MIN_PEAKS_TO_INDEX = 5
@@ -829,7 +832,9 @@ class Indexer:
             peak_npix_by_frame,
             peak_nmask_by_frame,
         )
-        seeded: list[tuple[int, int, Tensor, Tensor, Optional[Tensor]]] = []
+        # each frame's seed peaks, then the candidates of every frame at once (the
+        # step seed), one call per set of seeding settings
+        staged = []
         for idx, (positions, intensities, _, weights, *_) in data.items():
             if (
                 positions.ndim != 2
@@ -846,10 +851,26 @@ class Indexer:
                     if weights is None
                     else (weights if keep is None else weights[keep])
                 )
-                A_init = self._seed_orientations(q_seed, weights=w_seed)
-            if A_init.shape[0] == 0:
-                continue
-            seeded.append((int(idx), int(positions.shape[0]), q, A_init, weights))
+            staged.append((int(idx), int(positions.shape[0]), q, weights, q_seed, w_seed))
+        groups: dict = {}
+        for k, st in enumerate(staged):
+            key = (self._seed_params(int(st[4].shape[0])), st[5] is None)
+            groups.setdefault(key, []).append(k)
+        A_init: dict[int, Tensor] = {}
+        for (params, no_weights), ks in groups.items():
+            q_list = [staged[k][4] for k in ks]
+            like = q_list[0]
+            qr = Ragged.from_list(q_list, like=like.new_zeros(0, 3))
+            wr = None if no_weights else Ragged.from_list([staged[k][5] for k in ks], like=like.new_zeros(0))
+            with torch.no_grad():
+                out = seed_step(qr, wr, self.B_target, params)
+            for f, k in enumerate(ks):
+                n = seed_count(params, int(staged[k][4].shape[0]))
+                if n:
+                    A_init[k] = out.A[f, :n]
+        seeded: list[tuple[int, int, Tensor, Tensor, Optional[Tensor]]] = [
+            (st[0], st[1], st[2], A_init[k], st[3]) for k, st in enumerate(staged) if k in A_init
+        ]
 
         if not seeded:
             return {}
@@ -894,6 +915,20 @@ class Indexer:
             q, intensities, SelectSeedPeaksParams(self.seed.max_seed_peaks)
         )
         return None if out.index.shape[0] == q.shape[0] else out.index
+
+    def _seed_params(self, n_peaks: int) -> SeedParams:
+        # the step seed's settings for a frame with n_peaks seed peaks: frames with
+        # few peaks widen the search (adaptive_sparse), as _seed_orientations does
+        n_dir, n_spin, top_dir, top_k = (
+            self.n_directions,
+            self.seed.n_spin,
+            self.seed.top_directions,
+            self.seed.max_candidates,
+        )
+        if self.seed.adaptive_sparse and n_peaks < self.seed.sparse_peak_threshold:
+            s = self.seed.sparse_scale
+            n_dir, n_spin, top_dir, top_k = int(n_dir * s), int(n_spin * s), int(top_dir * s), int(top_k * s)
+        return SeedParams(self.q_tolerance, n_dir, n_spin, top_dir, top_k)
 
     def _seed_orientations(
         self,
@@ -1380,6 +1415,7 @@ class Indexer:
                 bright_threshold,
                 enrich_alpha=enrich_alpha,
             )
+            kept = []
             for b in buf:
                 crystals = results.get(b["idx"], [])
                 if enrich_alpha is not None:
@@ -1388,7 +1424,9 @@ class Indexer:
                         for r in crystals
                         if r.enrich_p is not None and r.enrich_p <= enrich_alpha
                     ]
-                self._flag_overlaps(crystals)
+                kept.append(crystals)
+            self._flag_overlaps([], frames=kept)  # every frame of the batch at once
+            for b, crystals in zip(buf, kept):
                 stats.indexed += bool(crystals)
                 stats.crystals += len(crystals)
                 yield FrameIndexResult(
@@ -1440,9 +1478,16 @@ class Indexer:
 
         return FrameIndexStream(_gen(), stats=stats)
 
-    def _flag_overlaps(self, crystals: list[IndexResult]) -> None:
+    def _flag_overlaps(self, crystals: list[IndexResult], frames: Optional[list[list[IndexResult]]] = None) -> None:
         # disk pixels shared with any predicted disk on the panel, across all lattices
-        active = [r for r in crystals if r._integration_positions is not None]
+        # of a frame; with frames, every frame of a batch at once (frames never share)
+        if frames is not None:
+            runs = [[r for r in fr if r._integration_positions is not None] for fr in frames]
+            active = [r for run in runs for r in run]
+            group_sizes = [sum(len(r._integration_positions) for r in run) for run in runs]
+        else:
+            active = [r for r in crystals if r._integration_positions is not None]
+            group_sizes = None
         if not active:
             return
         positions = torch.cat([r._integration_positions for r in active])
@@ -1479,7 +1524,7 @@ class Indexer:
                 for r in active
             ]
         )
-        shared = disk_overlap_counts(positions, radius, panel)
+        shared = disk_overlap_counts(positions, radius, panel, group_sizes)
         offset = 0
         for r in active:
             count = len(r._integration_positions)

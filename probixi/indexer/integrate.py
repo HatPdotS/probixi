@@ -25,8 +25,11 @@ def disk_overlap_counts(
     positions: Tensor,
     radius_px: float | Tensor,
     panels: Tensor | None = None,
+    group_sizes: list[int] | None = None,
 ) -> Tensor:
-    # Per centre: disk pixels shared with another disk on its panel; radius () or (N,)
+    # Per centre: disk pixels shared with another disk on its panel; radius () or (N,).
+    # group_sizes (host): consecutive runs of centres (frames) that never share a
+    # pixel with another run; each block is compared with its own runs only
     if positions.ndim != 2 or positions.shape[1] != 2:
         raise ValueError("positions must have shape (N, 2)")
     device = positions.device
@@ -42,17 +45,41 @@ def disk_overlap_counts(
     pc = centre[:, 1, None] + dc
     covered = torch.zeros(pr.shape, dtype=torch.long, device=device)
     far = 1 << 40
-    for start in range(0, len(centre), 512):
-        block = centre[start : start + 512]
-        d2 = (block[:, None] - centre[None]).square().sum(-1)
-        reach = (radius[start : start + 512, None] + radius[None]) ** 2
+    n_all = len(centre)
+    if group_sizes is not None:
+        ends, total = [], 0
+        for g in group_sizes:
+            total += g
+            ends.append(total)
+        if total != n_all:
+            raise ValueError("group_sizes must add up to the number of centres")
+        import bisect
+
+        group = torch.repeat_interleave(
+            torch.arange(len(group_sizes), device=device), torch.tensor(group_sizes, device=device), output_size=n_all
+        )
+    for start in range(0, n_all, 512):
+        stop = min(start + 512, n_all)
+        lo, hi = 0, n_all
+        if group_sizes is not None:  # the runs this block's centres belong to
+            k0 = bisect.bisect_right(ends, start)
+            k1 = bisect.bisect_right(ends, stop - 1)
+            lo = ends[k0 - 1] if k0 else 0
+            hi = ends[k1]
+        block = centre[start:stop]
+        others = centre[lo:hi]
+        d2 = (block[:, None] - others[None]).square().sum(-1)
+        reach = (radius[start:stop, None] + radius[None, lo:hi]) ** 2
         row = torch.arange(len(block), device=device)
-        d2[row, start + row] = far  # ignore self-distance
+        d2[row, start - lo + row] = far  # ignore self-distance
         if panels is not None:
-            d2.masked_fill_(panels[start : start + 512, None] != panels[None], far)
+            d2.masked_fill_(panels[start:stop, None] != panels[None, lo:hi], far)
+        if group_sizes is not None:  # a block may span frames: no pairs across them
+            d2.masked_fill_(group[start:stop, None] != group[None, lo:hi], far)
         i, j = (d2 <= reach).nonzero(as_tuple=True)
         if len(i):
             i = i + start
+            j = j + lo
             inside = (pr[i] - centre[j, 0, None]) ** 2 + (
                 pc[i] - centre[j, 1, None]
             ) ** 2 <= radius[j, None] ** 2

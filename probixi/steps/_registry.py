@@ -25,4 +25,5 @@ STEPS = {
     "clean_frames": "probixi.steps.clean_frames",
     "predict": "probixi.steps.predict",
     "integrate": "probixi.steps.integrate",
+    "seed": "probixi.steps.seed",
 }
