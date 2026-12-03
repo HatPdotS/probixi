@@ -8,8 +8,8 @@
 - ``consts`` (5,): ``[bc_row, bc_col, pix_A, clen_A, wavelength_A]``.
 - ``q`` (N, 3): ``(s_hat - s0) / lambda`` in 1/A, the beam along +z.
 
-Items are peaks. The reference computes in the dtype of its inputs; the Triton
-kernel takes float32 only.
+Items are peaks. The reference and the Rust kernel compute in the dtype of
+their inputs (float32 or float64); the Triton kernel takes float32 only.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ class Out(NamedTuple):
 STEP = Step(
     "lift",
     reference="probixi.steps.lift.reference:lift",
-    backends={"triton": "probixi.steps.lift.triton"},
+    backends={"triton": "probixi.steps.lift.triton", "rust": "probixi.steps.lift.rust"},
     items="peaks",
     item_args=("pos",),
     compare=dict(q=Close()),

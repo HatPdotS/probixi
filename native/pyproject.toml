@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.15,<2"]
+build-backend = "maturin"
+
+[project]
+name = "probixi-native"
+# The version is Cargo.toml's (maturin fills it in).
+dynamic = ["version"]
+description = "CPU kernels of probixi's pipeline steps"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = ["numpy>=2"]
+
+[tool.maturin]
+module-name = "probixi_native"

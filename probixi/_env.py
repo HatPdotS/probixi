@@ -80,13 +80,10 @@ def _probe_nvcomp() -> Optional[str]:
 
 
 def _probe_native() -> Optional[str]:
-    try:
-        import probixi_native  # noqa: F401
-    except ImportError:
-        return "probixi_native is not installed"
-    except Exception as e:  # noqa: BLE001
-        return f"probixi_native does not import: {type(e).__name__}: {e}"
-    return None
+    # import probixi_native and check its protocol
+    from .steps._native import why_not
+
+    return why_not()
 
 
 def _probe_mps() -> Optional[str]:
