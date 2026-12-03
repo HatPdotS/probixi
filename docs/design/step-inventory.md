@@ -21,6 +21,9 @@ are in `step-backends.md`:
     the host.
 - Costs are ms per PAL frame on an A100, measured on B.
 
+How each impure function splits into a fast pure core and the driver's
+control flow is in `pure-cores.md`.
+
 ## A. Decode
 
 | step | where | inputs | outputs | have | need |
