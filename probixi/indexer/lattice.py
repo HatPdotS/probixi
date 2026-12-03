@@ -30,15 +30,16 @@ def cell_to_B(
         raise ValueError("invalid cell parameters (cz^2 <= 0)")
     c_vec = [cx, cy, math.sqrt(cz_sq)]
 
-    M = torch.tensor([a_vec, b_vec, c_vec], dtype=dtype, device=device).T
-    return torch.linalg.inv(M).transpose(-1, -2)
+    # 3 x 3 algebra on the host: on a GPU it is a few launches and a sync each
+    M = torch.tensor([a_vec, b_vec, c_vec], dtype=dtype).T
+    return torch.linalg.inv(M).transpose(-1, -2).to(device)
 
 
 def B_to_cell(B: Tensor) -> CellParams:
     # Inverse of cell_to_B: edges in A and angles in rad from B
     if B.shape[-2:] != (3, 3):
         raise ValueError("B must be (3, 3)")
-    M = torch.linalg.inv(B.transpose(-1, -2))
+    M = torch.linalg.inv(B.detach().cpu().transpose(-1, -2))
     av, bv, cv = M[:, 0], M[:, 1], M[:, 2]
     a, b, c, bc, ac, ab = torch.stack(
         [

@@ -26,22 +26,6 @@ def gaussian_kernel_2d(
     return k / k.sum()
 
 
-def gaussian_kernel_1d(
-    size: int,
-    sigma: float,
-    device: Optional[torch.device] = None,
-    dtype: torch.dtype = torch.float32,
-) -> Tensor:
-    # 1D factor of the separable Gaussian; outer(a, a) == gaussian_kernel_2d
-    if size < 1 or size % 2 != 1:
-        raise ValueError("size must be a positive odd integer")
-    if sigma <= 0:
-        raise ValueError("sigma must be > 0")
-    ax = torch.arange(size, dtype=dtype, device=device) - (size - 1) / 2.0
-    g1 = torch.exp(-0.5 * (ax / sigma) ** 2)
-    return g1 / g1.sum()
-
-
 def _separable_1d(kernel: Tensor) -> Tensor:
     # 1D factor of a separable kernel K = outer(a, a): a = K[:, c] / sqrt(K[c, c])
     c = kernel.shape[0] // 2
@@ -66,7 +50,6 @@ def _sep_correlate(x4d: Tensor, a: Tensor, pad_mode: str = "constant") -> Tensor
     return F.conv2d(tc, kc)
 
 
-# cached separable ones-kernels for the box filter, keyed (radius, device, dtype)
 _BOX_KERNEL_CACHE: dict = {}
 
 
@@ -160,6 +143,27 @@ def matched_filter_z(
         den = F.conv2d(F.pad(m, pad), (u * u).view(1, 1, kH, kW)).reshape(mask.shape)
     # den = sum(u^2 m): unit variance under H0 however much of u is masked
     return num.reshape(z.shape) / den.clamp_min(1e-12).sqrt()
+
+
+@torch.no_grad()
+def matched_filter_z_stack(
+    z: Tensor, kernel: Tensor, mask: Tensor, den: Optional[Tensor] = None
+) -> Tensor:
+    # matched_filter_z of a (B, H, W) stack as two depthwise (grouped) 1D
+    # convolutions, the frames as channels: 5-9x faster on a GPU than a
+    # single-channel convolution per frame
+    u = (kernel / kernel.norm().clamp_min(1e-12)).to(z)
+    uhat = _separable_1d(u)
+    n = uhat.numel()
+    B, H, W = z.shape
+    zm = (z * mask.to(z)).view(1, B, H, W)
+    rows = uhat.view(1, 1, 1, n).expand(B, 1, 1, n).contiguous()
+    cols = uhat.view(1, 1, n, 1).expand(B, 1, n, 1).contiguous()
+    num = F.conv2d(zm, rows, padding=(0, n // 2), groups=B)
+    num = F.conv2d(num, cols, padding=(n // 2, 0), groups=B).view(B, H, W)
+    if den is None:
+        den = matched_filter_denominator(mask, kernel)
+    return num / den.clamp_min(1e-12).sqrt()
 
 
 @torch.no_grad()

@@ -11,6 +11,9 @@ from ..io.cell import CellParams
 from ..kernels import select
 from .lattice import B_to_cell
 
+# Levenberg-Marquardt rounds of refine_cell; hkl is reassigned between them
+CELL_ROUNDS = 2
+
 
 @dataclass
 class RefineResult:
@@ -21,7 +24,6 @@ class RefineResult:
     soft_score: Tensor
     indexed: Tensor
     hkl: Tensor
-    history: Tensor
 
 
 def _axis_angle_to_rotation(omega: Tensor) -> Tensor:
@@ -103,14 +105,9 @@ def _B_from_params(p: Tensor) -> Tensor:
     return torch.linalg.inv(M).transpose(-1, -2)
 
 
-def _assign_hkls(
-    A: Tensor, q: Tensor, q_tolerance: float, khat: Optional[Tensor] = None
-) -> tuple[Tensor, Tensor]:
-    # khat (N, 3), when given, drops the residual along the scattered beam from the test
+def _assign_hkls(A: Tensor, q: Tensor, q_tolerance: float) -> tuple[Tensor, Tensor]:
     hkl = torch.round(q @ torch.linalg.inv(A).transpose(-1, -2))
     d = hkl @ A.transpose(-1, -2) - q
-    if khat is not None:
-        d = d - (d * khat).sum(-1, keepdim=True) * khat
     indexed = d.norm(dim=-1) < q_tolerance
     return hkl, indexed
 
@@ -123,27 +120,25 @@ def refine_cell(
     template: CellParams,
     q_tolerance: float,
     iters: int = 8,
-    rounds: int = 2,
     edge_tolerance: float = 0.05,
     angle_tolerance_rad: float = math.radians(3.0),
     wavelength: Optional[float] = None,
 ) -> Optional[tuple[Tensor, Tensor, Tensor, float, bool]]:
     # LM over rotation and cell; returns (A, hkl, indexed, rmsd, improved) or None
-    kernel = select("refine_cell", True)
+    kernel = select("refine_cell", A.is_cuda)
     if kernel is not None:
-        return kernel.refine_analytic(
-            A,
-            q,
-            hkl,
-            indexed,
+        return kernel.refine_batch(
+            [A],
+            [q],
+            [hkl],
+            [indexed],
             template,
             q_tolerance,
             iters,
-            rounds,
             edge_tolerance,
             angle_tolerance_rad,
-            wavelength,
-        )
+            [wavelength],
+        )[0]
     dtype, out_device = A.dtype, A.device
     device = torch.device("cpu")
     wd = torch.float32
@@ -216,7 +211,7 @@ def refine_cell(
 
     before = float(whitened(A.to(wd), hkl_d, indexed).square().mean())
     A_new = A.to(wd)
-    for _ in range(rounds):
+    for _ in range(CELL_ROUNDS):
         if int(indexed.sum()) * 3 <= m:  # fewer residuals than free parameters
             return None
         sel = indexed.clone()
@@ -229,7 +224,10 @@ def refine_cell(
         f = resid(theta)
         loss = float(f.square().sum())
         for _ in range(iters):
-            J = torch.autograd.functional.jacobian(resid, theta, vectorize=True)
+            # forward mode: one pass per parameter (<= 9), not per residual (4 per peak)
+            J = torch.autograd.functional.jacobian(
+                resid, theta, vectorize=True, strategy="forward-mode"
+            )
             g = J.transpose(-1, -2) @ f
             Hm = J.transpose(-1, -2) @ J
             damp = lam * torch.diag(torch.diagonal(Hm)) + 1e-18 * eye
@@ -263,6 +261,50 @@ def refine_cell(
     )
 
 
+def refine_cells(
+    A: list[Tensor],
+    q: list[Tensor],
+    hkl: list[Tensor],
+    indexed: list[Tensor],
+    template: CellParams,
+    q_tolerance: float,
+    iters: int = 8,
+    edge_tolerance: float = 0.05,
+    angle_tolerance_rad: float = math.radians(3.0),
+    wavelength: Optional[list[Optional[float]]] = None,
+) -> list[Optional[tuple[Tensor, Tensor, Tensor, float, bool]]]:
+    # refine_cell of each crystal in one batch on the accelerated backend
+    if not A:
+        return []
+    wavelength = wavelength or [None] * len(A)
+    kernel = select("refine_cell", A[0].is_cuda)
+    if kernel is not None:
+        return kernel.refine_batch(
+            A,
+            q,
+            hkl,
+            indexed,
+            template,
+            q_tolerance,
+            iters,
+            edge_tolerance,
+            angle_tolerance_rad,
+            wavelength,
+        )
+    return [
+        refine_cell(
+            *crystal,
+            template,
+            q_tolerance,
+            iters,
+            edge_tolerance,
+            angle_tolerance_rad,
+            wl,
+        )
+        for *crystal, wl in zip(A, q, hkl, indexed, wavelength)
+    ]
+
+
 def _assign_hkls_padded(
     A: Tensor,
     q_pad: Tensor,
@@ -290,8 +332,11 @@ def _empty_refine_result(device, dtype) -> RefineResult:
         soft_score=torch.zeros(0, dtype=dtype, device=device),
         indexed=torch.zeros(0, 0, dtype=torch.bool, device=device),
         hkl=torch.zeros(0, 0, 3, dtype=torch.long, device=device),
-        history=torch.zeros(0, dtype=torch.float32),
     )
+
+
+# Most peaks per frame the Triton refinement takes; a frame with more is refined by torch
+_KERNEL_MAX_PEAKS = 8192
 
 
 def refine_multiframe_known_B(
@@ -301,7 +346,6 @@ def refine_multiframe_known_B(
     lr: float = 1e-3,
     max_iters: int = 200,
     reassign_every: int = 10,
-    min_indexed: int = 6,
     weights_per_frame: Optional[list[Optional[Tensor]]] = None,
 ) -> list[RefineResult]:
     # Pads to (F, K_max) candidates and (F, N_max) peaks for one batched Adam run
@@ -310,21 +354,44 @@ def refine_multiframe_known_B(
         return []
     if len(q_obs_per_frame) != F:
         raise ValueError("A_init_per_frame and q_obs_per_frame must align")
-    supported = (
-        max_iters > 0
-        and reassign_every > 0
-        and all(0 < len(a) <= 128 and a.shape[1:] == (3, 3) for a in A_init_per_frame)
-        and all(0 < len(q) <= 128 and q.shape[1:] == (3,) for q in q_obs_per_frame)
+    fits = [
+        0 < len(a) <= 128
+        and a.shape[1:] == (3, 3)
+        and 0 < len(q) <= _KERNEL_MAX_PEAKS
+        and q.shape[1:] == (3,)
         and all(
             t.is_cuda
             and t.dtype == torch.float32
             and not t.requires_grad
             and t.device == A_init_per_frame[0].device
-            for t in [*A_init_per_frame, *q_obs_per_frame]
+            for t in (a, q)
         )
+        for a, q in zip(A_init_per_frame, q_obs_per_frame)
+    ]
+    batch_fits = (
+        max_iters > 0
+        and reassign_every > 0
         and (weights_per_frame is None or len(weights_per_frame) == F)
     )
-    kernel = select("refine", supported)
+    if batch_fits and any(fits) and not all(fits) and select("refine", True):
+        # One frame beyond the kernel would send the whole batch to torch: only it goes
+        out: dict[int, RefineResult] = {}
+        for side in (True, False):
+            idx = [f for f in range(F) if fits[f] == side]
+            part = refine_multiframe_known_B(
+                [A_init_per_frame[f] for f in idx],
+                [q_obs_per_frame[f] for f in idx],
+                q_tolerance=q_tolerance,
+                lr=lr,
+                max_iters=max_iters,
+                reassign_every=reassign_every,
+                weights_per_frame=None
+                if weights_per_frame is None
+                else [weights_per_frame[f] for f in idx],
+            )
+            out.update(zip(idx, part))
+        return [out[f] for f in range(F)]
+    kernel = select("refine", batch_fits and all(fits))
     if kernel is not None:
         return kernel.refine_triton(
             A_init_per_frame,
@@ -333,7 +400,6 @@ def refine_multiframe_known_B(
             lr=lr,
             max_iters=max_iters,
             reassign_every=reassign_every,
-            min_indexed=min_indexed,
             weights_per_frame=weights_per_frame,
         )
     use_soft = weights_per_frame is not None
@@ -370,7 +436,6 @@ def refine_multiframe_known_B(
     omega = torch.zeros(F, K_max, 3, dtype=dtype, device=device, requires_grad=True)
     optim = torch.optim.Adam([omega], lr=lr)
 
-    history: list[float] = []
     with torch.no_grad():
         hkl, indexed = _assign_hkls_padded(
             A_anchor,
@@ -405,13 +470,7 @@ def refine_multiframe_known_B(
         # Weights each inlier residual by its detection posterior c_i
         wmask = mask * w_pad.unsqueeze(1) if use_soft else mask
         per_w = wmask.sum(dim=-1).clamp_min(1.0)
-        per_loss = (sq * wmask).sum(dim=-1) / per_w
-        # degen is constant in omega: it marks the loss history, not the gradient
-        degen = (mask.sum(dim=-1) < min_indexed).to(dtype)
-        per_loss = (per_loss + degen) * cand_mask_f
-        loss = per_loss.sum()
-        loss_val = float(loss.detach().item())
-        history.append(loss_val)
+        loss = ((sq * wmask).sum(dim=-1) / per_w * cand_mask_f).sum()
 
         optim.zero_grad(set_to_none=True)
         loss.backward()
@@ -438,7 +497,6 @@ def refine_multiframe_known_B(
         else:
             soft_score = n_indexed.to(dtype)
 
-    history_tensor = torch.tensor(history, dtype=torch.float32)
     results: list[RefineResult] = []
     for f in range(F):
         K_f, N_f = K_per[f], N_per[f]
@@ -450,7 +508,6 @@ def refine_multiframe_known_B(
                 soft_score=soft_score[f, :K_f],
                 indexed=indexed[f, :K_f, :N_f],
                 hkl=hkl[f, :K_f, :N_f],
-                history=history_tensor,
             )
         )
     return results

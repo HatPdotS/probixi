@@ -90,7 +90,7 @@ def _induced_inlier_counts(
     A: Tensor, q: Tensor, q_tolerance: float, weights: Tensor | None = None
 ) -> Tensor:
     # A (C, 3, 3), q (N, 3): weight of peaks with |A round(A^-1 q) - q| < q_tolerance
-    A_inv = torch.linalg.inv(A)
+    A_inv = torch.linalg.inv_ex(A)[0]  # rotated target bases: never singular; no sync
     hkl = torch.round(torch.einsum("cij,nj->cni", A_inv, q))
     q_pred = torch.einsum("cij,cnj->cni", A, hkl)
     diff = q_pred - q.unsqueeze(0)

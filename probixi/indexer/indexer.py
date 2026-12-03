@@ -12,10 +12,10 @@ from ..peakfinding.peaks import PeakResult
 from .forward import detector_to_q
 from .integrate import (
     A_INV_TO_NM_INV,
+    annulus_for_disk,
     disk_overlap_counts,
     falloff_resolution_limit,
     integrate_rings,
-    peak_resolution_limit,
     radius_by_shell,
     ring_sums,
     spot_enrichment,
@@ -23,7 +23,7 @@ from .integrate import (
 )
 from .lattice import B_to_cell, cell_to_B
 from .predict import detector_q_max, predict_reflections
-from .refine import RefineResult, refine_cell, refine_multiframe_known_B
+from .refine import RefineResult, refine_cells, refine_multiframe_known_B
 from .rocking import estimate_mosaicity
 from .seed import sphere_seed_candidates
 
@@ -37,8 +37,7 @@ MIN_PEAKS_PER_LATTICE = 6
 FALLBACK_RADII = (3.0, 4.0, 7.36)
 
 
-#: a found peak within this distance (px) explains a prediction; only the
-#: enrichment test uses it, predictions are never moved
+# px within which a found peak explains a prediction, for the enrichment test only
 EXPLAINED_RADIUS_PX = 5.0
 
 
@@ -71,7 +70,7 @@ class IndexStats:
 
     @property
     def index_rate_of_hits(self) -> float:
-        """Indexed solutions per hit (0 when no hits)."""
+        """Indexed frames per hit (0 when no hits)."""
         return self.indexed / self.hits if self.hits else 0.0
 
 
@@ -107,8 +106,6 @@ class IndexResult:
         (N,) integrated peak intensity (ADU), aligned with ``positions``.
     sigmas : Tensor
         (N,) 1-sigma uncertainty on each intensity.
-    loss_history : Tensor
-        Per-iteration refinement loss (excluded from repr).
     predicted_hkl : Tensor, optional
         (M, 3) Miller indices of all reflections predicted to diffract on this
         frame, or None if prediction/integration was not run.
@@ -191,7 +188,6 @@ class IndexResult:
     positions: Tensor
     intensities: Tensor
     sigmas: Tensor
-    loss_history: Tensor = field(repr=False)
     predicted_hkl: Optional[Tensor] = None
     predicted_positions: Optional[Tensor] = None
     predicted_intensities: Optional[Tensor] = None
@@ -398,14 +394,6 @@ class IntegrateConfig:
         Equal-count shells in the falloff scan.
     resolution_min_refl : int
         Fewest measured reflections for a falloff estimate.
-    resolution_percentile : float
-        Quantile of the indexed peaks' ``|q|`` used as the diffraction limit
-        when neither the second-highest indexed peak nor the falloff crossing is
-        available. ``<= 0`` reports no limit. Every reflection is integrated to
-        the detector edge whatever the limit, so the merge sets the cutoff.
-    resolution_snr_floor : float
-        Smallest peak ``I/sigma`` counted by ``resolution_percentile``; ``<= 0``
-        counts every indexed peak, as does a crystal with none above the floor.
     adu_per_photon : float, optional
         Gain for the shot-noise term of ``sigma(I)``. ``None`` takes the
         measured photon-transfer gain, else the geometry's
@@ -420,6 +408,15 @@ class IntegrateConfig:
     aperture_tolerance : float
         ``"auto"`` only: between-crystal spread of the captured fraction above
         which ``"flux"`` is considered.
+    shell_disk : bool
+        Grow the signal disk with resolution, from the profiles stacked around
+        the predicted positions of the calibration lattices. False integrates
+        every reflection with one disk. A stream header states one disk, so a
+        stream needs False for its header to describe every reflection.
+    radii : tuple of float, optional
+        ``(disk, annulus_in, annulus_out)`` in pixels, in place of the radii
+        measured at calibration. Use it to give every part of a split run the
+        same disk.
     """
 
     enabled: bool = True
@@ -434,11 +431,11 @@ class IntegrateConfig:
     resolution_isigma: float = 0.5
     resolution_nbins: int = 10
     resolution_min_refl: int = 40
-    resolution_percentile: float = 0.90
-    resolution_snr_floor: float = 0.0
     adu_per_photon: Optional[float] = None
     aperture: str = "auto"
     aperture_tolerance: float = 0.02
+    shell_disk: bool = True
+    radii: Optional[tuple[float, float, float]] = None
 
 
 @dataclass
@@ -650,8 +647,6 @@ class Indexer:
         Cell-acceptance tolerances.
     integrate : IntegrateConfig, optional
         Prediction and integration settings.
-    dtype : torch.dtype, optional
-        Lattice-math dtype, ``torch.float32`` by default.
     device : torch.device, optional
         Device for all tensors.
     """
@@ -664,7 +659,6 @@ class Indexer:
         refine: Optional[RefineConfig] = None,
         cell_match: Optional[CellMatchConfig] = None,
         integrate: Optional[IntegrateConfig] = None,
-        dtype: Optional[torch.dtype] = None,
         device: Optional[torch.device] = None,
     ):
         required = {"beam_center", "clen", "pixel_size", "wavelength"}
@@ -678,7 +672,7 @@ class Indexer:
         self.refine = refine or RefineConfig()
         self.cell_match = cell_match or CellMatchConfig()
         self.integrate = integrate or IntegrateConfig()
-        self.dtype = dtype if dtype is not None else torch.float32
+        self.dtype = torch.float32
         self.device = device
         self._geometry_gain = geometry.get("adu_per_photon")
         self._measured_gain: Optional[float] = None
@@ -746,21 +740,18 @@ class Indexer:
     def lift(
         self,
         positions: Tensor,
-        frame_rotation: Optional[Tensor] = None,
         frame_index: Optional[int] = None,
     ) -> Tensor:
         """Lift (N, 2) ``(row, col)`` positions to q (N, 3) in A^-1."""
         return detector_to_q(
             positions.to(device=self.device, dtype=self.dtype),
             self._geometry_at(frame_index),
-            frame_rotation=frame_rotation,
             dtype=self.dtype,
         )
 
     def index_frames(
         self,
         positions_by_frame: dict[int, Tensor],
-        frame_rotations: Optional[dict[int, Tensor]] = None,
         intensities_by_frame: Optional[dict[int, Tensor]] = None,
         sigmas_by_frame: Optional[dict[int, Tensor]] = None,
         weights_by_frame: Optional[dict[int, Tensor]] = None,
@@ -778,16 +769,15 @@ class Indexer:
         ----------
         positions_by_frame : dict of int -> Tensor
             Per-frame (N, 2) peak ``(row, col)`` positions.
-        frame_rotations : dict of int -> Tensor, optional
-            Per-frame (3, 3) lab-to-crystal rotations.
         intensities_by_frame, sigmas_by_frame : dict of int -> Tensor, optional
             Per-peak intensities and 1-sigma uncertainties, aligned with
             ``positions_by_frame``; zeros when omitted.
         weights_by_frame : dict of int -> Tensor, optional
             Per-peak detection posteriors, which weight seeding and refinement.
-        peak_bg_by_frame, peak_npix_by_frame, peak_nmask_by_frame : dict of int -> Tensor, optional
-            Per-peak background sum (ADU), pixel count, and mask-bordering pixel
-            count, carried onto the result for the writers.
+        peak_bg_by_frame, peak_npix_by_frame, peak_nmask_by_frame : dict, optional
+            Per-frame tensors of each peak's background sum (ADU), pixel count,
+            and mask-bordering pixel count, carried onto the result for the
+            writers.
 
         Returns
         -------
@@ -817,8 +807,7 @@ class Indexer:
                 or positions.shape[0] < 4
             ):
                 continue
-            rotation = (frame_rotations or {}).get(idx)
-            q = self.lift(positions, frame_rotation=rotation, frame_index=idx)
+            q = self.lift(positions, frame_index=idx)
             with torch.no_grad():
                 keep = self._seed_keep_indices(q, intensities)
                 q_seed = q if keep is None else q[keep]
@@ -843,14 +832,12 @@ class Indexer:
             lr=self.refine.lr,
             max_iters=self.refine.max_iters,
             reassign_every=self.refine.reassign_every,
-            min_indexed=self.refine.min_indexed,
             weights_per_frame=[s[4] for s in seeded] if has_weights else None,
         )
 
-        out: dict[int, IndexResult] = {}
-        for (idx, n_peaks, q, _, _), rr in zip(seeded, results):
-            built = self._build_indexing_result(
-                rr,
+        frames = [
+            dict(
+                result=rr,
                 frame_index=idx,
                 n_peaks=n_peaks,
                 positions=data[idx][0],
@@ -861,9 +848,10 @@ class Indexer:
                 peak_npix=data[idx][5],
                 peak_nmask=data[idx][6],
             )
-            if built is not None:
-                out[idx] = built
-        return out
+            for (idx, n_peaks, q, _, _), rr in zip(seeded, results)
+        ]
+        built = self._build_indexing_results(frames)
+        return {f["frame_index"]: b for f, b in zip(frames, built) if b is not None}
 
     def _seed_keep_indices(
         self, q: Tensor, intensities: Optional[Tensor]
@@ -890,7 +878,6 @@ class Indexer:
             self.seed.top_directions,
             self.seed.max_candidates,
         )
-        # Widens the search on frames with few peaks
         if (
             self.seed.adaptive_sparse
             and int(q_seed.shape[0]) < self.seed.sparse_peak_threshold
@@ -925,108 +912,155 @@ class Indexer:
         peak_nmask: Optional[Tensor] = None,
     ) -> Optional[IndexResult]:
         # Pick the best refined candidate whose cell matches the target, or None.
-        if result.A.shape[0] == 0:
-            return None
-        if intensities is None:
-            intensities = torch.zeros(
-                positions.shape[0], dtype=positions.dtype, device=positions.device
-            )
-        if sigmas is None:
-            sigmas = torch.zeros(
-                positions.shape[0], dtype=positions.dtype, device=positions.device
-            )
-        n_indexed = result.n_indexed
-        soft = result.soft_score
-        if self.seed.rank_sigma is not None:
-            q = self.lift(positions, frame_index=frame_index) if q is None else q
-            predicted = torch.einsum("cij,cnj->cni", result.A, result.hkl.to(result.A))
-            soft = torch.exp(
-                -((predicted - q).square().sum(-1)) / (2 * self.seed.rank_sigma**2)
-            ).sum(-1)
-        rmsd = result.rmsd
-        # Ranks by c-weighted inliers; the rmsd term, at most 1e-3, breaks near-ties
-        score = soft - rmsd / (rmsd.max().clamp_min(1e-12) * 1e3)
-        ranking = torch.argsort(score, descending=True).tolist()
-        n_indexed_host = n_indexed.tolist()
-        for cand in ranking:
-            if n_indexed_host[cand] < self.refine.min_indexed:
-                continue
-            A_cand = result.A[cand]
-            hkl_c, indexed_c = result.hkl[cand], result.indexed[cand]
-            n_c, rmsd_c = n_indexed_host[cand], float(rmsd[cand])
-            if self.refine.cell:
-                q = self.lift(positions, frame_index=frame_index) if q is None else q
-                A_cand, hkl_c, indexed_c, n_c, rmsd_c = self._refine_cell(
-                    A_cand, q, hkl_c, indexed_c, n_c, rmsd_c, frame_index
-                )
-            try:
-                cell = B_to_cell(A_cand)
-                B = cell_to_B(cell, device=A_cand.device, dtype=A_cand.dtype)
-                U = A_cand @ torch.linalg.inv(B)
-            except Exception:
-                continue
-            if not self._cell_matches_target(cell):
-                continue
-            return IndexResult(
-                frame_index=frame_index,
-                n_peaks=n_peaks,
-                n_indexed=n_c,
-                rmsd=rmsd_c,
-                A=A_cand,
-                U=U,
-                B=B,
-                cell=cell,
-                indexed_mask=indexed_c,
-                hkl=hkl_c,
-                positions=positions,
-                intensities=intensities,
-                sigmas=sigmas,
-                loss_history=result.history,
-                peak_background_sum=peak_bg,
-                peak_n_pixels=peak_npix,
-                peak_n_masked=peak_nmask,
-                adu_per_photon=self._adu_per_photon(),
-            )
-        return None
+        frame = dict(
+            result=result,
+            frame_index=frame_index,
+            n_peaks=n_peaks,
+            positions=positions,
+            intensities=intensities,
+            sigmas=sigmas,
+            q=q,
+            peak_bg=peak_bg,
+            peak_npix=peak_npix,
+            peak_nmask=peak_nmask,
+        )
+        return self._build_indexing_results([frame])[0]
 
-    def _refine_cell(
-        self,
-        A: Tensor,
-        q: Tensor,
-        hkl: Tensor,
-        indexed: Tensor,
-        n_indexed: int,
-        rmsd: float,
-        frame_index: Optional[int] = None,
-    ) -> tuple[Tensor, Tensor, Tensor, int, float]:
-        # Keeps the Adam solution unless LM improves it and still matches the target
-        out = refine_cell(
-            A,
-            q,
-            hkl,
-            indexed,
+    def _build_indexing_results(
+        self, frames: list[dict]
+    ) -> list[Optional[IndexResult]]:
+        # Each round refines the next candidate of every unresolved frame in one batch
+        ranked, hosts = [], []
+        for f in frames:
+            result = f["result"]
+            if result.A.shape[0] == 0:
+                ranked.append([])
+                hosts.append(None)
+                continue
+            soft = result.soft_score
+            if self.seed.rank_sigma is not None:
+                q = self._frame_q(f)
+                predicted = torch.einsum(
+                    "cij,cnj->cni", result.A, result.hkl.to(result.A)
+                )
+                soft = torch.exp(
+                    -((predicted - q).square().sum(-1)) / (2 * self.seed.rank_sigma**2)
+                ).sum(-1)
+            rmsd = result.rmsd
+            # Rank by c weighted inliers and let the small rmsd term break near ties
+            score = soft - rmsd / (rmsd.max().clamp_min(1e-12) * 1e3)
+            n_host = result.n_indexed.tolist()
+            ranked.append(
+                [
+                    c
+                    for c in torch.argsort(score, descending=True).tolist()
+                    if n_host[c] >= self.refine.min_indexed
+                ]
+            )
+            hosts.append((n_host, rmsd.tolist()))
+        built: list[Optional[IndexResult]] = [None] * len(frames)
+        rank = 0
+        while True:
+            todo = [
+                k
+                for k in range(len(frames))
+                if built[k] is None and rank < len(ranked[k])
+            ]
+            if not todo:
+                return built
+            picks = []
+            for k in todo:
+                result, cand = frames[k]["result"], ranked[k][rank]
+                picks.append(
+                    (
+                        result.A[cand],
+                        result.hkl[cand],
+                        result.indexed[cand],
+                        hosts[k][0][cand],
+                        hosts[k][1][cand],
+                    )
+                )
+            if self.refine.cell:
+                picks = self._refine_cells([frames[k] for k in todo], picks)
+            for k, pick in zip(todo, picks):
+                built[k] = self._accept_candidate(frames[k], *pick)
+            rank += 1
+
+    def _frame_q(self, f: dict) -> Tensor:
+        if f.get("q") is None:
+            f["q"] = self.lift(f["positions"], frame_index=f["frame_index"])
+        return f["q"]
+
+    def _accept_candidate(
+        self, f: dict, A: Tensor, hkl: Tensor, indexed: Tensor, n: int, rmsd: float
+    ) -> Optional[IndexResult]:
+        try:
+            cell = B_to_cell(A)
+            B = cell_to_B(cell, device=A.device, dtype=A.dtype)
+            U = A @ torch.linalg.inv_ex(B)[0]  # B of a valid cell; no sync
+        except Exception:
+            return None
+        if not self._cell_matches_target(cell):
+            return None
+        positions = f["positions"]
+        zeros = torch.zeros(
+            positions.shape[0], dtype=positions.dtype, device=positions.device
+        )
+        intensities, sigmas = f.get("intensities"), f.get("sigmas")
+        return IndexResult(
+            frame_index=f["frame_index"],
+            n_peaks=f["n_peaks"],
+            n_indexed=n,
+            rmsd=rmsd,
+            A=A,
+            U=U,
+            B=B,
+            cell=cell,
+            indexed_mask=indexed,
+            hkl=hkl,
+            positions=positions,
+            intensities=zeros if intensities is None else intensities,
+            sigmas=zeros if sigmas is None else sigmas,
+            peak_background_sum=f.get("peak_bg"),
+            peak_n_pixels=f.get("peak_npix"),
+            peak_n_masked=f.get("peak_nmask"),
+            adu_per_photon=self._adu_per_photon(),
+        )
+
+    def _refine_cells(self, frames: list[dict], picks: list[tuple]) -> list[tuple]:
+        # Keeps each Adam solution unless LM improves it and still matches the target
+        outs = refine_cells(
+            [p[0] for p in picks],
+            [self._frame_q(f) for f in frames],
+            [p[1] for p in picks],
+            [p[2] for p in picks],
             self.target_cell,
             self.q_tolerance,
             iters=self.refine.cell_iters,
             edge_tolerance=self.cell_match.edge_tolerance,
             angle_tolerance_rad=self.cell_match.angle_tolerance_rad,
-            wavelength=float(self._geometry_at(frame_index)["wavelength"]),
+            wavelength=[
+                float(self._geometry_at(f["frame_index"])["wavelength"]) for f in frames
+            ],
         )
-        if out is None:
-            return A, hkl, indexed, n_indexed, rmsd
-        A_r, hkl_r, indexed_r, rmsd_r, improved = out
-        n_r = int(indexed_r.sum())
-        if not improved or n_r < self.refine.min_indexed:
-            return A, hkl, indexed, n_indexed, rmsd
-        try:
-            if not self._cell_matches_target(B_to_cell(A_r)):
-                return A, hkl, indexed, n_indexed, rmsd
-        except Exception:
-            return A, hkl, indexed, n_indexed, rmsd
-        return A_r, hkl_r, indexed_r, n_r, rmsd_r
+        kept = []
+        for pick, out in zip(picks, outs):
+            if out is not None:
+                A_r, hkl_r, indexed_r, rmsd_r, improved = out
+                n_r = int(indexed_r.sum())
+                try:
+                    if (
+                        improved
+                        and n_r >= self.refine.min_indexed
+                        and self._cell_matches_target(B_to_cell(A_r))
+                    ):
+                        pick = (A_r, hkl_r, indexed_r, n_r, rmsd_r)
+                except Exception:
+                    pass
+            kept.append(pick)
+        return kept
 
     def _positions_from_frame(self, r: PeakResult) -> tuple[Optional[Tensor], ...]:
-        # Pull kept peak-blob centroids and photometry off a PeakResult
         stats = r.kept_stats
         positions = torch.stack([stats.row_centroid, stats.col_centroid], dim=-1).to(
             device=self.device, dtype=self.dtype
@@ -1080,7 +1114,6 @@ class Indexer:
         intensities_by_frame: dict[int, Tensor],
         sigmas_by_frame: dict[int, Tensor],
         weights_by_frame: dict[int, Tensor],
-        frame_rotations: Optional[dict[int, Tensor]] = None,
         peak_bg_by_frame: Optional[dict[int, Tensor]] = None,
         peak_npix_by_frame: Optional[dict[int, Tensor]] = None,
         peak_nmask_by_frame: Optional[dict[int, Tensor]] = None,
@@ -1101,11 +1134,9 @@ class Indexer:
         intensities_by_frame, sigmas_by_frame, weights_by_frame : dict of int -> Tensor
             Peak intensities, sigmas, and detection posteriors aligned with
             ``positions_by_frame``.
-        frame_rotations : dict of int -> Tensor, optional
-            Per-frame (3, 3) lab-to-crystal rotations.
-        peak_bg_by_frame, peak_npix_by_frame, peak_nmask_by_frame : dict of int -> Tensor, optional
-            Per-peak photometry as for :meth:`index_frames`, removed with the
-            peaks so each lattice keeps its own.
+        peak_bg_by_frame, peak_npix_by_frame, peak_nmask_by_frame : dict, optional
+            Per-frame per-peak photometry as for :meth:`index_frames`, removed
+            with the peaks so each lattice keeps its own.
         maps_by_frame : dict of int -> tuple, optional
             Per-frame ``(excess, var, mask, mean)`` maps. With ``enrich_alpha``,
             each lattice is integrated and gated as it is found; a rejected
@@ -1136,7 +1167,6 @@ class Indexer:
                 break
             results = self.index_frames(
                 {i: v[0] for i, v in remaining.items()},
-                frame_rotations=frame_rotations,
                 intensities_by_frame={i: v[1] for i, v in remaining.items()},
                 sigmas_by_frame={i: v[2] for i, v in remaining.items()},
                 weights_by_frame={i: v[3] for i, v in remaining.items()},
@@ -1147,7 +1177,6 @@ class Indexer:
             next_remaining = {}
             for i, result in results.items():
                 previous = output.setdefault(i, [])
-                # Skips a lattice found again, in any setting
                 if any(_same_lattice(r.A, result.A) for r in previous):
                     continue
                 maps = (maps_by_frame or {}).get(i)
@@ -1163,12 +1192,8 @@ class Indexer:
                 if n == self.seed.max_lattices:
                     continue
                 # Removes the peaks this lattice explains and searches the rest
-                q = self.lift(
-                    result.positions,
-                    frame_rotation=(frame_rotations or {}).get(i),
-                    frame_index=i,
-                )
-                hkl = torch.round(q @ torch.linalg.inv(result.A).T)
+                q = self.lift(result.positions, frame_index=i)
+                hkl = torch.round(q @ torch.linalg.inv_ex(result.A)[0].T)
                 assigned = (hkl @ result.A.T - q).norm(dim=-1) < (
                     self.seed.peel_radius or self.q_tolerance
                 )
@@ -1186,7 +1211,6 @@ class Indexer:
         self,
         peak_stream: Iterable[PeakResult],
         batch_size: int = 8,
-        frame_rotations: Optional[dict[int, Tensor]] = None,
         bright_threshold: float = 5.0,
         enrich_alpha: Optional[float] = None,
     ) -> IndexStream["IndexResult"]:
@@ -1194,7 +1218,7 @@ class Indexer:
 
         Parameters
         ----------
-        peak_stream, batch_size, frame_rotations, bright_threshold, enrich_alpha
+        peak_stream, batch_size, bright_threshold, enrich_alpha
             As for :meth:`index_frame_stream`.
 
         Returns
@@ -1204,14 +1228,13 @@ class Indexer:
             :class:`FrameIndexStream`.
         """
         return self.index_frame_stream(
-            peak_stream, batch_size, frame_rotations, bright_threshold, enrich_alpha
+            peak_stream, batch_size, bright_threshold, enrich_alpha
         ).flatten()
 
     def index_frame_stream(
         self,
         peak_stream: Iterable[PeakResult],
         batch_size: int = 8,
-        frame_rotations: Optional[dict[int, Tensor]] = None,
         bright_threshold: float = 5.0,
         enrich_alpha: Optional[float] = None,
     ) -> "FrameIndexStream":
@@ -1224,8 +1247,6 @@ class Indexer:
         batch_size : int, default 8
             Frames per refinement batch; their pixel maps are held until the
             batch is yielded.
-        frame_rotations : dict of int -> Tensor, optional
-            Per-frame (3, 3) lab-to-crystal rotations.
         bright_threshold : float, default 5.0
             Whitened threshold that marks a pixel bright for the enrichment test.
         enrich_alpha : float, optional
@@ -1247,7 +1268,6 @@ class Indexer:
             hits = [b for b in buf if len(b["pos"]) >= MIN_PEAKS_TO_INDEX]
             results = self.index_lattices(
                 {b["idx"]: b["pos"] for b in hits},
-                frame_rotations=frame_rotations,
                 intensities_by_frame={b["idx"]: b["I"] for b in hits},
                 sigmas_by_frame={b["idx"]: b["sig"] for b in hits},
                 weights_by_frame={b["idx"]: b["w"] for b in hits},
@@ -1386,14 +1406,13 @@ class Indexer:
     def _reflection_radii(self, q: Tensor) -> tuple:
         # The learned shell radius for every reflection; the base disk until learned
         base = self._radii()
-        if self._radius_by_q is None:
+        if self._radius_by_q is None or not self.integrate.shell_disk:
             return base
         edges, shell = self._radius_by_q
         k = torch.bucketize(q, edges.to(q)).clamp(1, len(shell)) - 1
-        r = torch.tensor(shell, dtype=q.dtype, device=q.device)[k]
-        r_in = torch.clamp(r + 1.0, min=base[1])
-        # r_out keeps the base annulus area
-        return r, r_in, (r_in * r_in + base[2] ** 2 - base[1] ** 2).sqrt()
+        return annulus_for_disk(
+            torch.tensor(shell, dtype=q.dtype, device=q.device)[k], base
+        )
 
     def _stack_profiles(self, excess, var, valid, positions, pred) -> None:
         # Stacks excess, clipped at 10 sigma, around the predictions per |q| shell
@@ -1434,6 +1453,9 @@ class Indexer:
         return self._resolved_aperture or self.integrate.aperture
 
     def _radii(self) -> tuple[float, float, float]:
+        if self.integrate.radii is not None:
+            r_disk, r_in, r_out = (float(r) for r in self.integrate.radii)
+            return r_disk, r_in, r_out
         return self._measured_radii or FALLBACK_RADII
 
     def _adu_per_photon(self) -> float:
@@ -1570,18 +1592,7 @@ class Indexer:
         elif drl is None:
             drl = falloff
         if drl is None:
-            if peak_res_nm is not None:
-                peak_snr = None
-                if result.intensities is not None and result.sigmas is not None:
-                    peak_snr = result.intensities / result.sigmas
-                drl = peak_resolution_limit(
-                    peak_res_nm,
-                    self.integrate.resolution_percentile,
-                    snr=peak_snr,
-                    snr_floor=self.integrate.resolution_snr_floor,
-                )
-            else:
-                drl = float("inf")
+            drl = float("inf")
         result.diffraction_limit = drl
         # a real lattice also carries signal where no found peak explains it
         explained = torch.zeros_like(sig_ok)

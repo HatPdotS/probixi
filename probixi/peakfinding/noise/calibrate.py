@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import math
 import warnings
+from collections import deque
 from collections.abc import Sized
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import islice
 from typing import Iterable, Optional
@@ -148,6 +150,10 @@ def calibrate_noise(
     frames = seed_frames if isinstance(seed_frames, Sized) else list(seed_frames)
     if len(frames) == 0:
         raise ValueError("seed_frames is empty")
+    if noise_model.per_frame:
+        return _calibrate_per_frame(
+            noise_model, frames, subsample, em_iters, robust_z, rng_seed
+        )
     if warm:
         for f in frames:
             noise_model.update(f)
@@ -217,6 +223,44 @@ def calibrate_noise(
 
 
 @torch.no_grad()
+@torch.no_grad()
+def _calibrate_per_frame(
+    noise_model, frames, subsample: int, em_iters: int, robust_z: float, rng_seed: int
+) -> CalibrationResult:
+    # A per-frame model has nothing to blend: its pixel view holds each frame's
+    # own mean and variance once observed. Fit the variance scale on the background
+    # z of the seed frames and the peak mixture on the scaled z, as calibrate_noise.
+    mask = noise_model.valid_mask
+    valid_idx = torch.nonzero(mask.flatten(), as_tuple=False).squeeze(1)
+    if valid_idx.numel() == 0:
+        raise ValueError("no valid pixels to calibrate on")
+    gen = torch.Generator()
+    gen.manual_seed(rng_seed)
+    take = min(subsample, valid_idx.numel())
+    perm = torch.randperm(valid_idx.numel(), generator=gen)[:take]
+    idx = valid_idx[perm.to(valid_idx.device)]
+    zs = []
+    for f in frames:
+        noise_model.observe(f)
+        mu = noise_model.pixel.mean().flatten()[idx]
+        sd = noise_model.pixel.var().clamp_min(1e-12).sqrt().flatten()[idx]
+        zs.append((f.to(mu).flatten()[idx] - mu) / sd)
+    z = torch.stack(zs)
+    # the model's A should give the background z unit variance: var_scale is the check
+    zb = z[z.abs() < robust_z]
+    v = float(zb.var(unbiased=False)) if zb.numel() >= 100 else 1.0
+    var_scale = math.sqrt(max(v, 1e-6))
+    kappa, prior_peak = _em_two_gaussian((z / var_scale).flatten(), em_iters)
+    return CalibrationResult(
+        weights={"pixel": 1.0},
+        var_scale=var_scale,
+        kappa=kappa,
+        prior_peak=prior_peak,
+        background_var=v,
+        n_pixels=int(idx.numel()),
+    )
+
+
 def fit_photon_transfer(
     noise_model,
     *,
@@ -350,7 +394,6 @@ def flux_variance_floor(
     var0: Tensor,
     floor_coef: float = 0.15,
 ) -> Tensor:
-    # max(read_var + gain * level, floor_coef * var0, local_var), the first if fitted
     rv, g = noise_model.read_var, noise_model.gain
     floor = (float(floor_coef) * var0).clamp_min(1e-12)
     if rv is None or g is None:
@@ -472,8 +515,9 @@ def calibrate_threshold(
         which the mirrored tail still stands in for the positive one; above it
         the quietest ``quiet_quantile`` of frames are used instead.
     quiet_quantile : float
-        Fraction of frames with the lowest ``max(T)`` taken as quiet. Used only when
-        fewer than 4 frames pass the null cut and the mirrored tail ``-min_s T_s``
+        Fraction of frames with the lowest ``max(T)`` taken as quiet, at least 4
+        frames. Used only when fewer than 4 frames pass the null cut and either the
+        tail ratio exceeds ``tail_ratio_tol`` or the mirrored tail ``-min_s T_s``
         already meets the budget at the lowest grid value.
     mf_scales : tuple[float, ...]
         Gaussian template widths in pixels.
@@ -537,7 +581,6 @@ def calibrate_threshold(
     tgrid = torch.linspace(
         threshold_grid_min, threshold_grid_max, n_steps, device=device, dtype=dtype
     )
-    thr_list = tgrid.tolist()
 
     # keep max(T), a T subsample and the counts per frame; each T map is then freed
     t_max_per_frame: list[float] = []
@@ -547,55 +590,78 @@ def calibrate_threshold(
     per_frame_cap = max(1, body_subsample // n_frames)
 
     def blob_counts(T: Tensor) -> list[int]:
-        # per threshold: 3 x 3 local maxima above it, >= size_min of the 9 above too
+        # Count per threshold the maxima whose window keeps size_min values above it
         pooled = F.max_pool2d(T[None, None], kernel_size=3, stride=1, padding=1)
-        is_max = (T >= pooled[0, 0]) & mask
-        row: list[Tensor] = []
-        for thr in thr_list:
-            above = (T > thr) & mask
-            peaks = is_max & above
-            if size_min > 1:
-                local_size = 9.0 * F.avg_pool2d(
-                    above[None, None].to(dtype), kernel_size=3, stride=1, padding=1
-                )
-                peaks = peaks & (local_size[0, 0] >= float(size_min))
-            row.append(peaks.sum())
-        return torch.stack(row).tolist()
+        is_max = (T >= pooled[0, 0]) & mask & (T > tgrid[0])
+        rows, cols = torch.nonzero(is_max, as_tuple=True)
+        above = torch.where(mask & ~T.isnan(), T, float("-inf"))
+        padded = F.pad(above, (1, 1, 1, 1), value=float("-inf"))
+        window = torch.stack(
+            [padded[rows + dr, cols + dc] for dr in range(3) for dc in range(3)], dim=1
+        )
+        k = max(1, min(size_min, 9))
+        level = window.topk(k, dim=1).values[:, k - 1]
+        return (level[None, :] > tgrid[:, None]).sum(1).tolist()
 
     gen = torch.Generator(device="cpu").manual_seed(rng_seed)
-    for f in frames:
-        f = f.to(dtype=dtype, device=device)
-        lm, lv = local_mean_var(
-            f - mu,
-            mask,
-            local_inner_radius,
-            local_outer_radius,
-            clip_hi=LOCAL_BG_CLIP_K * var.sqrt(),
+    # A worker draws ahead in order since the draws depend only on the pixel count
+    n_body = int(mask.sum())
+    draws = ThreadPoolExecutor(max_workers=1)
+    pending = deque(
+        draws.submit(
+            lambda: torch.randperm(n_body, generator=gen, dtype=torch.int32)[
+                :per_frame_cap
+            ].long()
         )
-        mean_eff = mu + lm
-        if flux_variance:
-            var_eff = flux_variance_floor(
-                noise_model, mean_eff, lv, var, floor_coef=flux_var_floor
-            )
-        else:
-            var_eff = torch.maximum(var, lv)
-        z = torch.where(mask, (f - mean_eff) / var_eff.sqrt(), torch.zeros_like(f))
-        T: Optional[Tensor] = None
-        T_min: Optional[Tensor] = None
-        for k in kernels:
-            t = matched_filter_z(z, k, mask)
-            T = t if T is None else torch.maximum(T, t)
-            T_min = t if T_min is None else torch.minimum(T_min, t)
-        assert T is not None and T_min is not None
-        flat = T[mask]
-        t_max_per_frame.append(float(flat.max()))
-        if flat.numel() > per_frame_cap:
-            idx = torch.randperm(flat.numel(), generator=gen)[:per_frame_cap]
-            body_pieces.append(flat[idx.to(device)].cpu())
-        else:
-            body_pieces.append(flat.cpu())
-        counts.append(blob_counts(T))
-        mirrored.append(blob_counts(-T_min))
+        for _ in range(n_frames if n_body > per_frame_cap else 0)
+    )
+    try:
+        for f in frames:
+            f = f.to(dtype=dtype, device=device)
+            if noise_model.per_frame:
+                # as the finder: the frame's own background and A, no local correction
+                noise_model.observe(f)
+                pred = noise_model.predict(combination="calibrated")
+                mu, var = pred["mean"], pred["var"].clamp_min(1e-12)
+                z = torch.where(mask, (f - mu) / var.sqrt(), torch.zeros_like(f))
+            else:
+                lm, lv = local_mean_var(
+                    f - mu,
+                    mask,
+                    local_inner_radius,
+                    local_outer_radius,
+                    clip_hi=LOCAL_BG_CLIP_K * var.sqrt(),
+                )
+                mean_eff = mu + lm
+                if flux_variance:
+                    var_eff = flux_variance_floor(
+                        noise_model, mean_eff, lv, var, floor_coef=flux_var_floor
+                    )
+                else:
+                    var_eff = torch.maximum(var, lv)
+                z = torch.where(
+                    mask, (f - mean_eff) / var_eff.sqrt(), torch.zeros_like(f)
+                )
+            T: Optional[Tensor] = None
+            T_min: Optional[Tensor] = None
+            for k in kernels:
+                t = matched_filter_z(z, k, mask)
+                if noise_model.per_frame:
+                    t = t / noise_model.mf_scale(k)
+                T = t if T is None else torch.maximum(T, t)
+                T_min = t if T_min is None else torch.minimum(T_min, t)
+            assert T is not None and T_min is not None
+            flat = T[mask]
+            t_max_per_frame.append(float(flat.max()))
+            if flat.numel() > per_frame_cap:
+                idx = pending.popleft().result()
+                body_pieces.append(flat[idx.to(device)].cpu())
+            else:
+                body_pieces.append(flat.cpu())
+            counts.append(blob_counts(T))
+            mirrored.append(blob_counts(-T_min))
+    finally:
+        draws.shutdown(cancel_futures=True)
 
     t_body = torch.cat(body_pieces)
     mu0, sigma0 = _empirical_null_central_matching(t_body)
