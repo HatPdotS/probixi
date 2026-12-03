@@ -40,14 +40,22 @@ Items are reflections. Triton takes f32 only.
 
 | | name | shape, dtype | meaning |
 |---|---|---|---|
-| in | `A` | list of (K_f, 3, 3) f32 | candidates per frame |
-| in | `q` | list of (N_f, 3) f32 | peaks per frame |
-| in | `weights` | list of (N_f,) f32, or None | detection posteriors |
-| params | `q_tolerance`, `lr`, `max_iters`, `reassign_every`, `min_indexed` | | Adam steps on the axis-angle; inlier tolerance |
-| out | list of `RefineResult` | per frame: `A` (K, 3, 3), `rmsd`, `soft_score` (K,) f32, `n_indexed` (K,) i64, `indexed` (K, N) bool, `hkl` (K, N, 3) i64, `history` (max_iters,) f32 on the CPU | |
+| in | `A` | `Ragged` over frames, (K_f, 3, 3) f32/f64 | candidates per frame |
+| in | `q` | `Ragged` over frames, (N_f, 3), A's dtype | peaks per frame |
+| in | `weights` | `Ragged` over frames, (N_f,), or None | detection posteriors (None: all 1) |
+| params | `q_tolerance`, `lr`, `max_iters`, `reassign_every`, `min_indexed` | | Adam steps on the axis-angle; inlier tolerance; `reassign_every` ≤ 0 never reassigns |
+| out | `A` | `Ragged` over frames, (K_f, 3, 3) | refined candidates |
+| out | `rmsd`, `soft_score` | `Ragged` over frames, (K_f,) A's dtype | inlier rms residual; weighted inlier count |
+| out | `n_indexed` | `Ragged` over frames, (K_f,) i64 | inliers |
+| out | `indexed` | `Ragged` over frames, (K_f N_f,) bool | candidate-major: each candidate's run of the frame's peaks |
+| out | `hkl` | `Ragged` over frames, (K_f N_f, 3) i64 | same layout |
+| out | `history` | (F, max_iters), A's dtype, on the device | per frame, the loss summed over its candidates per step |
 
-Items are frames. Triton: 1–128 candidates and 1–128 peaks per frame, for
-the whole batch (A′1).
+Items are frames. Every backend takes every size: the Triton kernel (f32)
+loops over chunks of peaks, the Rust kernel (f32, f64) runs a task per
+candidate. No host sync, given the host sizes of `A` and `q`.
+`indexer.refine.refine_multiframe_known_B` keeps the list form (one
+`RefineResult` per frame, views of the runs).
 
 ### `pair_cc`: correlation of crystals with their partners
 
