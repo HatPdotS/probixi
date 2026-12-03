@@ -292,3 +292,19 @@ def test_peakfinder_scores_through_the_step():
     check(expect, scores["mf_max"], "PeakFinder.score vs the old matched filter")
     assert batch["mf_max"].shape == (2, 96, 96)
     assert math.isfinite(float(batch["mf_max"].abs().max()))
+
+
+def test_close_reports_the_p99_of_a_stack_past_torch_quantiles_limit():
+    # torch.quantile refuses more than 2**24 values: a stack of frames has more
+    import numpy as np
+
+    from probixi.steps._capture import _quantile
+
+    gen = torch.Generator().manual_seed(4)
+    small = torch.rand(1000, generator=gen, dtype=torch.float64)
+    assert _quantile(small, 0.99) == float(small.quantile(0.99))
+    big = torch.rand(2**24 + 7, generator=gen, dtype=torch.float64)
+    assert _quantile(big, 0.99) == pytest.approx(float(np.quantile(big.numpy(), 0.99)), rel=1e-12)
+    ref = torch.randn((2, 2**12, 2**11 + 1), generator=gen)
+    res = compare(Out(ref), Out(ref * (1 + 1e-6)), STEP.compare)["T"]
+    assert res["failed"] == 0 and 0 < res["p99_of_tol"] <= res["max_of_tol"] < 0.02
