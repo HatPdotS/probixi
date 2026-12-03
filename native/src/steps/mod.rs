@@ -4,8 +4,10 @@
 use pyo3::prelude::*;
 
 pub mod lift;
+pub mod select_seed_peaks;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     lift::register(m)?;
+    select_seed_peaks::register(m)?;
     Ok(())
 }

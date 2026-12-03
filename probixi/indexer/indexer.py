@@ -29,6 +29,8 @@ from ..steps.cell_check import Params as CellCheckParams
 from ..steps.refine_cells import STEP as refine_cells_step
 from ..steps.refine_cells import Params as RefineCellsParams
 from ..steps.refine_cells import dofs_of
+from ..steps.select_seed_peaks import STEP as select_seed_peaks_step
+from ..steps.select_seed_peaks import Params as SelectSeedPeaksParams
 from .candidates import first_pass, pad_frames, rank, take
 from .refine import CELL_ROUNDS, RefineResult, refine_multiframe_known_B
 from .rocking import estimate_mosaicity
@@ -891,15 +893,12 @@ class Indexer:
         self, q: Tensor, intensities: Optional[Tensor]
     ) -> Optional[Tensor]:
         # The brightest max_seed_peaks, or the lowest |q| without intensities
-        cap = self.seed.max_seed_peaks
-        n = q.shape[0]
-        if cap <= 0 or n <= cap:
-            return None
-        if intensities is not None and intensities.shape[0] == n:
-            return torch.topk(intensities, k=cap).indices
-        return torch.topk(
-            torch.linalg.vector_norm(q, dim=-1), k=cap, largest=False
-        ).indices
+        # (the step select_seed_peaks); None where every peak is kept, which
+        # the index's length tells without a sync
+        out = select_seed_peaks_step(
+            q, intensities, SelectSeedPeaksParams(self.seed.max_seed_peaks)
+        )
+        return None if out.index.shape[0] == q.shape[0] else out.index
 
     def _seed_orientations(
         self,
