@@ -15,6 +15,7 @@ pub mod filter_blobs;
 pub mod smooth_logits;
 pub mod mask_constants;
 pub mod local_mean_var;
+pub mod matched_filter;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     candidates::register(m)?;
@@ -29,5 +30,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     smooth_logits::register(m)?;
     mask_constants::register(m)?;
     local_mean_var::register(m)?;
+    matched_filter::register(m)?;
     Ok(())
 }

@@ -10,6 +10,8 @@ from torch import Tensor
 
 from ...kernels import select, tensor_key
 from ...steps.local_mean_var import STEP as local_mean_var, Params as LocalParams
+from ...steps.matched_filter import STEP as MATCHED_FILTER
+from ...steps.matched_filter import Params as MatchedFilterParams
 from ..noise.model import NoiseModel
 from .blobs import (
     BlobStats,
@@ -23,7 +25,7 @@ from .blobs import (
 from .neighborhood import (
     LOCAL_BG_CLIP_K,
     gaussian_kernel_2d,
-    matched_filter_z,
+    matched_filter_denominator,
     smooth_logits,
     smooth_logits_batch,
 )
@@ -447,12 +449,13 @@ class PeakFinder:
 
     @torch.no_grad()
     def _mf_scale_max(self, z: Tensor, mask: Tensor) -> Tensor:
-        zb = z.view(1, 1, *z.shape) if z.ndim == 2 else z.unsqueeze(1)
-        zm = zb * mask.to(z).view(1, 1, *mask.shape)
+        # max over the bank of the step matched_filter's responses, (H, W) or (B, H, W)
         stat: Optional[Tensor] = None
-        dens = self._mf_bank_den or [None] * len(self._mf_kernels)
+        dens = self._mf_bank_den or [
+            matched_filter_denominator(mask, k) for k in self._mf_kernels
+        ]
         for k, den in zip(self._mf_kernels, dens):
-            t = matched_filter_z(z, k, mask, den=den, zm=zm)
+            t = MATCHED_FILTER(z, k, mask, den, MatchedFilterParams()).T
             stat = t if stat is None else torch.maximum(stat, t)
         assert stat is not None, "matched filter requires at least one kernel scale"
         return stat
