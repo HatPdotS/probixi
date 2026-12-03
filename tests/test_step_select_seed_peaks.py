@@ -210,7 +210,8 @@ def test_kernel_matches_reference(kernel, name, dtype):
     out = STEP.run(kernel, q_k, i_k, params)
     assert out.index.dtype == torch.int64 and out.index.device.type == dev
     assert out.capped.dtype == torch.bool and out.capped.shape == ()
-    res = compare(ref, out, STEP.compare)
+    # the reference ran on the CPU: compare there
+    res = compare(ref, type(out)(*(t.cpu() for t in out)), STEP.compare)
     acc = _measured.setdefault((kernel, str(dtype)), dict(calls=0, values=0, failed=0))
     acc["calls"] += 1
     acc["values"] += res["index"]["n"]
