@@ -24,6 +24,7 @@ from .integrate import (
 from .lattice import cell_to_B
 from .predict import detector_q_max, predict_reflections
 from ..steps._ragged import Ragged
+from ..steps.cap_peaks import cap_frames
 from ..steps.cell_check import STEP as cell_check_step
 from ..steps.cell_check import Params as CellCheckParams
 from ..steps.refine_cells import STEP as refine_cells_step
@@ -818,18 +819,15 @@ class Indexer:
         if not positions_by_frame:
             return {}
 
-        data = {
-            i: self._cap_peak_data(
-                p,
-                (intensities_by_frame or {}).get(i),
-                (sigmas_by_frame or {}).get(i),
-                (weights_by_frame or {}).get(i),
-                (peak_bg_by_frame or {}).get(i),
-                (peak_npix_by_frame or {}).get(i),
-                (peak_nmask_by_frame or {}).get(i),
-            )
-            for i, p in positions_by_frame.items()
-        }
+        data = self._cap_frames(
+            positions_by_frame,
+            intensities_by_frame,
+            sigmas_by_frame,
+            weights_by_frame,
+            peak_bg_by_frame,
+            peak_npix_by_frame,
+            peak_nmask_by_frame,
+        )
         seeded: list[tuple[int, int, Tensor, Tensor, Optional[Tensor]]] = []
         for idx, (positions, intensities, _, weights, *_) in data.items():
             if (
@@ -1141,7 +1139,7 @@ class Indexer:
         return out
 
     def _positions_from_frame(self, r: PeakResult) -> tuple[Optional[Tensor], ...]:
-        # Pull kept peak-blob centroids and photometry off a PeakResult
+        # Pull kept peak-blob centroids and photometry off a PeakResult, uncapped
         stats = r.kept_stats
         positions = torch.stack([stats.row_centroid, stats.col_centroid], dim=-1).to(
             device=self.device, dtype=self.dtype
@@ -1154,9 +1152,7 @@ class Indexer:
         n_mask = stats.n_masked
         if n_mask is not None:
             n_mask = n_mask.to(device=self.device, dtype=self.dtype)
-        return self._cap_peak_data(
-            positions, intensities, sigmas, weights, bg_sum, n_pix, n_mask
-        )
+        return positions, intensities, sigmas, weights, bg_sum, n_pix, n_mask
 
     def _cap_peak_data(
         self,
@@ -1168,25 +1164,24 @@ class Indexer:
         peak_npix: Optional[Tensor] = None,
         peak_nmask: Optional[Tensor] = None,
     ) -> tuple[Optional[Tensor], ...]:
-        # Keeps the max_index_peaks brightest peaks in each array aligned with positions
-        values = (
-            positions,
-            intensities,
-            sigmas,
-            weights,
-            peak_bg,
-            peak_npix,
-            peak_nmask,
-        )
-        cap = self.seed.max_index_peaks
-        if cap is None or len(positions) <= cap:
-            return values
-        keep = (
-            intensities.topk(cap).indices
-            if intensities is not None
-            else torch.arange(cap, device=positions.device)
-        )
-        return tuple(v[keep] if v is not None else None for v in values)
+        # One frame's max_index_peaks brightest peaks in each array (the step cap_peaks)
+        frame = (positions, intensities, sigmas, weights, peak_bg, peak_npix, peak_nmask)
+        return cap_frames([frame], self.seed.max_index_peaks)[0]
+
+    def _cap_frames(
+        self,
+        positions_by_frame: dict[int, Tensor],
+        *fields_by_frame: Optional[dict[int, Tensor]],
+    ) -> dict[int, tuple[Optional[Tensor], ...]]:
+        # Every frame's max_index_peaks brightest peaks, aligned across the seven
+        # per-peak arrays (positions, then the dicts in _cap_peak_data's order;
+        # missing ones are None), in one call of the step cap_peaks
+        keys = list(positions_by_frame)
+        dicts = (*fields_by_frame, *(None,) * (6 - len(fields_by_frame)))
+        frames = [
+            (positions_by_frame[i], *((d or {}).get(i) for d in dicts)) for i in keys
+        ]
+        return dict(zip(keys, cap_frames(frames, self.seed.max_index_peaks)))
 
     def index_lattices(
         self,
@@ -1233,18 +1228,15 @@ class Indexer:
         dict of int -> list of IndexResult
             Accepted lattices keyed by frame index, in search order.
         """
-        remaining = {
-            i: self._cap_peak_data(
-                p,
-                intensities_by_frame[i],
-                sigmas_by_frame[i],
-                weights_by_frame[i],
-                (peak_bg_by_frame or {}).get(i),
-                (peak_npix_by_frame or {}).get(i),
-                (peak_nmask_by_frame or {}).get(i),
-            )
-            for i, p in positions_by_frame.items()
-        }
+        remaining = self._cap_frames(
+            positions_by_frame,
+            {i: intensities_by_frame[i] for i in positions_by_frame},
+            {i: sigmas_by_frame[i] for i in positions_by_frame},
+            {i: weights_by_frame[i] for i in positions_by_frame},
+            peak_bg_by_frame,
+            peak_npix_by_frame,
+            peak_nmask_by_frame,
+        )
         output = {}
         for n in range(1, self.seed.max_lattices + 1):
             if not remaining:
@@ -1358,7 +1350,15 @@ class Indexer:
             raise ValueError("batch_size must be positive")
         stats = IndexStats()
 
+        fields = ("pos", "I", "sig", "w", "peak_bg", "peak_npix", "peak_nmask")
+
         def _flush(buf: list[dict]) -> Iterator[FrameIndexResult]:
+            # the batch's max_index_peaks brightest peaks per frame, in one step call
+            capped = cap_frames(
+                [tuple(b[f] for f in fields) for b in buf], self.seed.max_index_peaks
+            )
+            for b, values in zip(buf, capped):
+                b.update(zip(fields, values))
             hits = [b for b in buf if len(b["pos"]) >= MIN_PEAKS_TO_INDEX]
             results = self.index_lattices(
                 {b["idx"]: b["pos"] for b in hits},
