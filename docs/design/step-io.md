@@ -123,7 +123,7 @@ All in `indexer/candidates.py`, on padded (F, K) tensors, with no sync.
 | `smooth_logits(logits, kernel, mask, den)` | logits (H, W); 5×5 kernel; mask; denominator | (H, W) masked local average | `smooth_logits_batch` for (B, H, W) |
 | `matched_filter_z(z, kernel, mask, den, zm)` | z (H, W) or (B, H, W); kernel (k, k); mask; denominator | T_s, same shape as z | T = max over the three kernels. On `batch-pipeline` it is divided by the per-kernel scale |
 | threshold (inline in `PeakFinder._extract`) | T (or posterior), mask (H, W) bool; `mf_threshold` (or posterior threshold) | binary (H, W) bool | |
-| `filter_blobs(stats, size_min, size_max, eccentricity_max, peakedness_min, footprint_scale, threshold, footprint_tolerance)` | `BlobStats`: size, eccentricity, peakedness, response_max (n,); 2, 30, 5, 1.2, max(σ), T, 4 | keep (n,) bool | with `footprint_cap(response_max, scale, threshold, tolerance)` → cap (n,) |
+| `filter_blobs(stats, size_min, size_max, eccentricity_max, peakedness_min, footprint_scale, threshold, footprint_tolerance)` | `BlobStats`: size, eccentricity, peakedness, response_max (n,); 2, 30, 5, 1.2, max(σ), T, 4 | keep (n,) bool | with `footprint_cap(response_max, scale, threshold, tolerance)` → cap (n,). Registered: step `filter_blobs(size, eccentricity, peakedness, response_max, Params) → (keep, cap)`, items blobs, reference, Triton and Rust in f32/f64; the old functions are facades |
 
 ### Indexing (`indexer/indexer.py`)
 
