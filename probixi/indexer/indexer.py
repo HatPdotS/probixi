@@ -29,7 +29,12 @@ from ..steps.cell_check import Params as CellCheckParams
 from ..steps.refine_cells import STEP as refine_cells_step
 from ..steps.refine_cells import Params as RefineCellsParams
 from ..steps.refine_cells import dofs_of
-from .candidates import first_pass, pad_frames, rank, take
+from ..steps.first_pass import STEP as first_pass_step
+from ..steps.rank import STEP as rank_step
+from ..steps.rank import Params as RankParams
+from ..steps.take import STEP as take_step
+from ..steps.take import Params as TakeParams
+from .candidates import pad_frames
 from .refine import CELL_ROUNDS, RefineResult, refine_multiframe_known_B
 from .rocking import estimate_mosaicity
 from .seed import sphere_seed_candidates
@@ -1003,7 +1008,7 @@ class Indexer:
         rmsd, _ = pad_frames([d["result"].rmsd for d in fr])
         n_indexed, _ = pad_frames([d["result"].n_indexed for d in fr])
         A_pad, _ = pad_frames([d["result"].A for d in fr])
-        ranked = rank(soft, rmsd, n_indexed, valid, min_indexed)
+        ranked = rank_step(soft, rmsd, n_indexed, valid, RankParams(min_indexed))
 
         tc = self.target_cell
         check_params = CellCheckParams(
@@ -1029,7 +1034,7 @@ class Indexer:
         pick_col = torch.zeros(F, dtype=torch.long, device=device)
         chunks = []
         for start in range(0, K, R):
-            index, real = take(ranked, start, R)
+            index, real = take_step(ranked.order, ranked.n_eligible, TakeParams(start, R))
             A_c = A_pad[frame_ids, index].reshape(F * R, 3, 3)
             refined = None
             if self.refine.cell:
@@ -1069,7 +1074,7 @@ class Indexer:
                 keep = torch.zeros(F, R, dtype=torch.bool, device=device)
                 checked = cell_check_step(A_c, check_params)
                 match = checked.match.view(F, R)
-            col, hit = first_pass(real & match & ~resolved[:, None])
+            col, hit = first_pass_step(real & match & ~resolved[:, None])
             pick_chunk = torch.where(hit, len(chunks), pick_chunk)
             pick_col = torch.where(hit, col, pick_col)
             chunks.append((index, refined, keep, checked, n_refined))
