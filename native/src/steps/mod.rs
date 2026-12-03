@@ -4,6 +4,7 @@
 use pyo3::prelude::*;
 
 pub mod lift;
+pub mod refine_orientations;
 pub mod project;
 pub mod pair_cc;
 pub mod cell_check;
@@ -19,6 +20,7 @@ pub mod candidates;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     lift::register(m)?;
+    refine_orientations::register(m)?;
     project::register(m)?;
     pair_cc::register(m)?;
     cell_check::register(m)?;

@@ -315,6 +315,11 @@ class Step:
         with the items along dim 0. Needed for per-item admission.
     compare : dict, optional
         Comparison rule per output field, for :func:`probixi.steps.replay`.
+    compare_on : str, optional
+        ``"module:function"`` restricting a comparison to the part of the
+        output that later steps can use: ``fn(ref, out, args, kwargs) ->
+        (ref, out, compared, total)``, items kept and items in all
+        (docs/design/step-backends.md §9). Default: compare everything.
     """
 
     def __init__(
@@ -326,12 +331,14 @@ class Step:
         items: Optional[str] = None,
         item_args: Sequence[str] = (),
         compare: Optional[dict] = None,
+        compare_on: Optional[str] = None,
     ):
         self.name = name
         self.items = items
         self.item_args = tuple(item_args)
         self.backends = dict(backends or {})
         self.compare = dict(compare or {})
+        self._compare_on = compare_on
         self._reference_path = reference
         self._reference: Optional[Callable] = None
         self._signature: Optional[inspect.Signature] = None
@@ -339,6 +346,15 @@ class Step:
 
     def __repr__(self) -> str:
         return f"Step({self.name!r}, backends={sorted(self.backends)})"
+
+    def compared(self, ref, out, args=(), kwargs=None):
+        """``(ref, out, compared, total)``: the outputs restricted to what is
+        compared (``compare_on``), with items kept and items in all; without a
+        restriction the outputs whole and both counts None."""
+        if self._compare_on is None:
+            return ref, out, None, None
+        module, _, attr = self._compare_on.partition(":")
+        return getattr(importlib.import_module(module), attr)(ref, out, tuple(args), dict(kwargs or {}))
 
     @property
     def reference(self) -> Callable:

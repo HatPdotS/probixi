@@ -211,6 +211,17 @@ def compare(ref, out, rules: dict) -> dict:
     return report
 
 
+def compare_step(step, ref, out, args=(), kwargs=None) -> dict:
+    """:func:`compare` under ``step``'s rules, on the part of the output the
+    step compares (``Step.compare_on``); then a ``_compared`` entry gives the
+    items kept (``compared``) of all (``n``)."""
+    ref, out, kept, total = step.compared(ref, out, args, kwargs)
+    report = compare(ref, out, step.compare)
+    if total is not None:
+        report["_compared"] = dict(rule="subset", n=int(total), compared=int(kept), failed=0)
+    return report
+
+
 def replay(directory: str, step: str, backends=None, device=None) -> dict:
     """Run captured calls of ``step`` through the reference and each backend.
 
@@ -260,10 +271,12 @@ def replay(directory: str, step: str, backends=None, device=None) -> dict:
                 continue
             out = module.run(*args, **kwargs)
             r["calls"] += 1
-            for name, res in compare(ref, out, s.compare).items():
+            for name, res in compare_step(s, ref, out, args, kwargs).items():
                 acc_f = r["fields"].setdefault(name, dict(rule=res["rule"], n=0, failed=0))
                 acc_f["n"] += res["n"]
                 acc_f["failed"] += res["failed"]
+                if "compared" in res:
+                    acc_f["compared"] = acc_f.get("compared", 0) + res["compared"]
                 for k in ("max_of_tol", "p99_of_tol"):
                     if k in res:
                         acc_f[k] = max(acc_f.get(k, 0.0), res[k])

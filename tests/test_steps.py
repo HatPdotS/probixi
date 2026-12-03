@@ -436,22 +436,20 @@ def test_lift_and_project_kernels_match_the_reference(panels):
 
 
 @pytest.mark.skipif(not CUDA, reason="needs CUDA")
-def test_refine_orientations_takes_a_batch_only_within_the_cap():
+def test_refine_orientations_takes_every_batch_on_triton():
+    # no cap: frames beyond main's 128 peaks run on the kernel, not as a fallback
     from probixi.indexer.refine import refine_multiframe_known_B
 
     gen = torch.Generator(device="cuda").manual_seed(1)
     A = [torch.eye(3, device="cuda") * 0.02 + 1e-3 * torch.randn(3, 3, device="cuda", generator=gen) for _ in range(2)]
     q_small = [torch.randn(40, 3, device="cuda", generator=gen) * 0.1 for _ in range(2)]
     refine_multiframe_known_B([a[None] for a in A], q_small, max_iters=20)
-    assert "refine_orientations/triton" in steps.counters()["calls"]
-    big = [q_small[0], torch.randn(129, 3, device="cuda", generator=gen) * 0.1]
-    with pytest.warns(FallbackWarning, match="more than 128 peaks"):
-        refine_multiframe_known_B([a[None] for a in A], big, max_iters=20)
-    f = steps.counters()["fallbacks"]
-    assert f == [dict(step="refine_orientations", backend="triton", device="cuda",
-                      reason="a frame with more than 128 peaks in the batch", items=2)]
-    with use_backends(fallback="error"), pytest.raises(FallbackError):
-        refine_multiframe_known_B([a[None] for a in A], big, max_iters=20)
+    big = [q_small[0], torch.randn(1029, 3, device="cuda", generator=gen) * 0.1]
+    with use_backends(fallback="error"):
+        res = refine_multiframe_known_B([a[None] for a in A], big, max_iters=20)
+    assert [r.hkl.shape for r in res] == [(1, 40, 3), (1, 1029, 3)]
+    assert steps.counters()["calls"]["refine_orientations/triton"] == dict(calls=2, items=4, seconds=0.0)
+    assert steps.counters()["fallbacks"] == []
 
 
 @pytest.mark.skipif(not CUDA, reason="needs CUDA")
