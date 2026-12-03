@@ -17,4 +17,5 @@ STEPS = {
     "take": "probixi.steps.take",
     "first_pass": "probixi.steps.first_pass",
     "filter_blobs": "probixi.steps.filter_blobs",
+    "smooth_logits": "probixi.steps.smooth_logits",
 }

@@ -193,19 +193,11 @@ def smooth_logits(
     mask: Optional[Tensor] = None,
     den: Optional[Tensor] = None,
 ) -> Tensor:
-    # mask-weighted local average, K separable (2x 1D conv)
+    # Mask-weighted local average of one (H, W) frame: the step
+    # probixi.steps.smooth_logits (K separable, reflect-padded)
     if logits.ndim != 2 or kernel.ndim != 2:
         raise ValueError("logits and kernel must be 2D")
-    a = _separable_1d(kernel).to(logits)
-    if mask is None:
-        return _sep_correlate(logits.view(1, 1, *logits.shape), a, "reflect").reshape(
-            logits.shape
-        )
-    m = mask.to(logits)
-    num = _sep_correlate((logits * m).view(1, 1, *logits.shape), a, "reflect").reshape(
-        logits.shape
-    )
-    return num / (den if den is not None else mask_denominator(m, kernel))
+    return _smooth_logits_step(logits, kernel, mask, den)
 
 
 @torch.no_grad()
@@ -215,12 +207,17 @@ def smooth_logits_batch(
     mask: Optional[Tensor] = None,
     den: Optional[Tensor] = None,
 ) -> Tensor:
-    # Batched smooth_logits; logits (B,H,W), den (H,W) broadcasts over the batch
+    # Batched smooth_logits; logits (B,H,W), mask and den (H,W) shared by the batch
     if logits.ndim != 3 or kernel.ndim != 2:
         raise ValueError("logits must be 3D (B,H,W) and kernel must be 2D")
-    a = _separable_1d(kernel).to(logits)
-    if mask is None:
-        return _sep_correlate(logits.unsqueeze(1), a, "reflect").squeeze(1)
-    m = mask.to(logits)
-    num = _sep_correlate((logits * m).unsqueeze(1), a, "reflect").squeeze(1)
-    return num / (den if den is not None else mask_denominator(mask, kernel))
+    return _smooth_logits_step(logits, kernel, mask, den)
+
+
+def _smooth_logits_step(
+    logits: Tensor, kernel: Tensor, mask: Optional[Tensor], den: Optional[Tensor]
+) -> Tensor:
+    from ...steps.smooth_logits import STEP
+
+    if mask is not None and den is None:
+        den = mask_denominator(mask, kernel)
+    return STEP(logits, kernel, mask, den).smoothed
