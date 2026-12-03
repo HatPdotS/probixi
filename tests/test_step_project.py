@@ -61,7 +61,7 @@ def _bases(kind: str, dtype=torch.float32, device="cpu") -> torch.Tensor:
     return torch.tensor(rows, dtype=dtype, device=device)
 
 
-def _q(n: int, bases: torch.Tensor, seed: int = 0, special: bool = True) -> tuple[torch.Tensor, int, int]:
+def _q(n: int, bases: torch.Tensor, seed: int = 0) -> tuple[torch.Tensor, int, int]:
     """q (n + 4P + 12, 3): lifted from n positions on, between and off the
     panels; then every panel's four corners exactly (on the panel edges); then
     SPECIAL. Returns q, n and the number of corners."""
@@ -74,8 +74,7 @@ def _q(n: int, bases: torch.Tensor, seed: int = 0, special: bool = True) -> tupl
     b = bases
     corners = torch.cat([torch.stack([b[:, i], b[:, j]], -1) for i in (0, 1) for j in (2, 3)])
     parts.append(lift.run("reference", corners, bases, consts).q)
-    if special:
-        parts.append(torch.tensor(SPECIAL, dtype=dtype))
+    parts.append(torch.tensor(SPECIAL, dtype=dtype))
     return torch.cat(parts), n, len(corners)
 
 
