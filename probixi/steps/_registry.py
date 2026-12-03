@@ -16,4 +16,5 @@ STEPS = {
     "rank": "probixi.steps.rank",
     "take": "probixi.steps.take",
     "first_pass": "probixi.steps.first_pass",
+    "filter_blobs": "probixi.steps.filter_blobs",
 }

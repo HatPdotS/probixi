@@ -11,6 +11,7 @@ pub mod cell_check;
 pub mod refine_cells;
 pub mod cap_peaks;
 pub mod select_seed_peaks;
+pub mod filter_blobs;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     candidates::register(m)?;
@@ -21,5 +22,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     refine_cells::register(m)?;
     cap_peaks::register(m)?;
     select_seed_peaks::register(m)?;
+    filter_blobs::register(m)?;
     Ok(())
 }
