@@ -9,7 +9,7 @@ from torch import Tensor
 
 from ..io.cell import CellParams
 from ..peakfinding.peaks import PeakResult
-from .forward import detector_to_q
+from .forward import detector_to_q, q_to_detector
 from .integrate import (
     A_INV_TO_NM_INV,
     annulus_for_disk,
@@ -22,7 +22,7 @@ from .integrate import (
     unexplained_signal_p,
 )
 from .lattice import cell_to_B
-from .predict import detector_q_max, predict_reflections
+from .predict import PredictedReflections, _hkl_box, detector_q_max, predict_reflections
 from ..steps._ragged import Ragged
 from ..steps.cap_peaks import cap_frames
 from ..steps.cell_check import STEP as cell_check_step
@@ -39,7 +39,11 @@ from ..steps.take import STEP as take_step
 from ..steps.take import Params as TakeParams
 from .candidates import pad_frames
 from .refine import CELL_ROUNDS, RefineResult, refine_multiframe_known_B
-from .rocking import estimate_mosaicity
+from .rocking import MOSAICITY_MIN_PEAKS, estimate_mosaicity
+from ..steps.integrate import STEP as integrate_step
+from ..steps.integrate import Params as IntegrateParams
+from ..steps.predict import STEP as predict_step
+from ..steps.predict import Params as PredictParams
 from .seed import sphere_seed_candidates
 
 MIN_PEAKS_TO_INDEX = 5
@@ -1238,16 +1242,27 @@ class Indexer:
                 peak_nmask_by_frame={i: v[6] for i, v in remaining.items()},
             )
             next_remaining = {}
+            fresh = {
+                i: result
+                for i, result in results.items()
+                if not any(_same_lattice(r.A, result.A) for r in output.get(i, []))
+            }
+            if enrich_alpha is not None:
+                self._integrate_results(
+                    [
+                        (result, *maps_by_frame[i])
+                        for i, result in fresh.items()
+                        if (maps_by_frame or {}).get(i) is not None
+                    ],
+                    bright_threshold,
+                    enrich_alpha=enrich_alpha,
+                )
             for i, result in results.items():
                 previous = output.setdefault(i, [])
-                if any(_same_lattice(r.A, result.A) for r in previous):
+                if i not in fresh:
                     continue
                 maps = (maps_by_frame or {}).get(i)
                 gated = enrich_alpha is not None and maps is not None
-                if gated:
-                    self._integrate_result(
-                        result, *maps, bright_threshold, enrich_alpha=enrich_alpha
-                    )
                 if not gated or (
                     result.enrich_p is not None and result.enrich_p <= enrich_alpha
                 ):
@@ -1353,19 +1368,20 @@ class Indexer:
                 bright_threshold=bright_threshold,
                 enrich_alpha=enrich_alpha,
             )
+            # every crystal of the batch not yet integrated, in one call
+            self._integrate_results(
+                [
+                    (r, b["excess"], b["var"], b["mask"], b["mean"])
+                    for b in buf
+                    if self.integrate.enabled and b["excess"] is not None
+                    for r in results.get(b["idx"], [])
+                    if r.enrich_p is None
+                ],
+                bright_threshold,
+                enrich_alpha=enrich_alpha,
+            )
             for b in buf:
                 crystals = results.get(b["idx"], [])
-                if self.integrate.enabled and b["excess"] is not None:
-                    for result in (r for r in crystals if r.enrich_p is None):
-                        self._integrate_result(
-                            result,
-                            b["excess"],
-                            b["var"],
-                            b["mask"],
-                            b["mean"],
-                            bright_threshold,
-                            enrich_alpha=enrich_alpha,
-                        )
                 if enrich_alpha is not None:
                     crystals = [
                         r
@@ -1537,6 +1553,292 @@ class Indexer:
         if self._geometry_gain is not None and self._geometry_gain > 0:
             return float(self._geometry_gain)
         return 1.0
+
+    #: crystals x box hkl per predict call; more crystals go in several calls
+    PREDICT_BUDGET = 2**26
+
+    @torch.no_grad()
+    def _integrate_results(
+        self,
+        items: list[tuple],
+        bright_threshold: float = 5.0,
+        enrich_alpha: Optional[float] = None,
+    ) -> None:
+        """:meth:`_integrate_result` for every ``(result, excess, var, valid_mask,
+        mean)`` of ``items`` at once: the same per-crystal outputs, with the
+        work batched over the crystals (the steps ``predict`` and ``integrate``)
+        and a few host syncs per call instead of many per crystal."""
+        items = list(items)
+        if not items:
+            return
+        if any(it[4] is None for it in items):  # integrate_rings needs the mean
+            for it in items:
+                self._integrate_result(*it, bright_threshold, enrich_alpha=enrich_alpha)
+            return
+        from ..steps._ragged import Ragged
+        from .integrate import ENRICH_RADIUS
+
+        results = [it[0] for it in items]
+        slot: dict[int, int] = {}
+        maps = []
+        for it in items:
+            if id(it[1]) not in slot:
+                slot[id(it[1])] = len(maps)
+                maps.append(it[1:])
+        ex0 = maps[0][0]
+        dt, dev = ex0.dtype, ex0.device
+        H, W = int(ex0.shape[-2]), int(ex0.shape[-1])
+        if self._q_max is None:
+            self._q_max = detector_q_max(self.geometry, (H, W))
+        C = len(results)
+        F = len(maps)
+        fslot = torch.tensor([slot[id(it[1])] for it in items], device=dev)
+        geoms = [self._geometry_at(r.frame_index) for r in results]
+        wl_host = [float(g["wavelength"]) for g in geoms]
+        wl = torch.tensor(wl_host, dtype=dt, device=dev)
+        bw = self.integrate.bandwidth
+        eta0 = math.radians(self.integrate.mosaicity_deg)
+        r_size = self.integrate.domain_size_recip
+        A_all = torch.stack([r.A for r in results]).to(dt)
+
+        # 1. mosaicity from each crystal's indexed peaks (estimate_mosaicity)
+        eta = torch.full((C,), eta0, dtype=torch.float64, device=dev)
+        if self.integrate.mosaicity_from_data:
+            sizes_p = [int(r.hkl.shape[0]) for r in results]
+            cid_p = torch.repeat_interleave(torch.arange(C, device=dev), torch.tensor(sizes_p, device=dev))
+            hkl_p = torch.cat([r.hkl for r in results]).to(dt)
+            used = torch.cat([r.indexed_mask for r in results]).to(dev)
+            q_p = torch.einsum("nj,nij->ni", hkl_p, A_all[cid_p])
+            qn = torch.linalg.vector_norm(q_p, dim=-1)
+            wl_p = wl[cid_p]
+            S = q_p * wl_p[:, None]
+            Sz = S[:, 2] + 1.0
+            eps = torch.sqrt(S[:, 0] ** 2 + S[:, 1] ** 2 + Sz * Sz) - 1.0
+            r_s = ((eps.abs() / wl_p) - 0.5 * wl_p * bw * qn * qn).clamp_min(0.0)
+            w = used.to(dt)
+            count = torch.zeros(C, dtype=torch.long, device=dev).index_add_(0, cid_p, used.long())
+            denom = torch.zeros(C, dtype=dt, device=dev).index_add_(0, cid_p, qn * qn * w).double()
+            num = torch.zeros(C, dtype=dt, device=dev).index_add_(0, cid_p, qn * r_s * w).double()
+            fit = 2.0 * (num / denom) * math.sqrt(math.pi / 2.0)
+            fit = torch.where(torch.isfinite(fit), fit, eta0).clamp(
+                math.radians(self.integrate.mosaicity_min_deg), math.radians(self.integrate.mosaicity_max_deg)
+            )
+            eta = torch.where((count >= MOSAICITY_MIN_PEAKS) & (denom > 1e-12), fit, eta)
+
+        # 2. the reflections on each crystal's Ewald shell (the step predict), one
+        # hkl box for all: the largest of the crystals' own boxes
+        q_max_host = [self._q_max * float(self.geometry["wavelength"]) / w_ for w_ in wl_host]
+        norms = torch.linalg.vector_norm(torch.linalg.inv(A_all.detach().cpu()), dim=2)  # sync
+        maxima = torch.ceil(torch.tensor(q_max_host, dtype=norms.dtype)[:, None] * norms).to(torch.long)
+        box = _hkl_box(tuple(maxima.amax(0).tolist()), self.target_cell.centering, dt, dev)
+        q_max_t = torch.tensor(q_max_host, dtype=dt, device=dev)
+        params = PredictParams(r_size, bw, self.integrate.predict_sigma, self.integrate.partiality_threshold)
+        per = max(1, self.PREDICT_BUDGET // max(int(box.shape[0]), 1))
+        cs, ms, qs, ns = [], [], [], []
+        for c0 in range(0, C, per):
+            c1 = min(C, c0 + per)
+            out = predict_step(A_all[c0:c1], box, q_max_t[c0:c1], eta[c0:c1].to(dt), wl[c0:c1], params)
+            c_k, m_k = out.keep.nonzero(as_tuple=True)  # sync
+            cs.append(c_k + c0)
+            ms.append(m_k)
+            qs.append(out.q[c_k, m_k])
+            ns.append(out.resolution[c_k, m_k])
+        crystal, m_idx, q, qn = (torch.cat(v) for v in (cs, ms, qs, ns))
+        positions = torch.empty((q.shape[0], 2), dtype=dt, device=dev)
+        by_geometry: dict[int, list[int]] = {}
+        for k, g in enumerate(geoms):
+            by_geometry.setdefault(id(g), []).append(k)
+        if len(by_geometry) == 1:
+            positions = q_to_detector(q, geoms[0], dtype=dt)
+        else:
+            for ks in by_geometry.values():
+                rows = torch.isin(crystal, torch.tensor(ks, device=dev))
+                positions[rows] = q_to_detector(q[rows], geoms[ks[0]], dtype=dt)
+        on = (positions[:, 0] >= 0) & (positions[:, 0] <= H - 1) & (positions[:, 1] >= 0) & (positions[:, 1] <= W - 1)
+        on = torch.where(on)[0]  # sync
+        crystal, m_idx, q, qn, positions = crystal[on], m_idx[on], q[on], qn[on], positions[on]
+        hkl = box[m_idx].to(torch.long)
+        sizes = torch.bincount(crystal, minlength=C).tolist()  # sync
+        offsets = [0]
+        for n in sizes:
+            offsets.append(offsets[-1] + n)
+        N = offsets[-1]
+
+        # 3. the enrichment test (spot_enrichment): bright maps once per frame
+        valid = torch.stack(
+            [m[2] if m[2] is not None else torch.ones((H, W), dtype=torch.bool, device=dev) for m in maps]
+        )
+        z = torch.stack([m[0] / m[1].clamp_min(1e-12).sqrt() for m in maps])
+        z = torch.where(valid, z, z.new_full((), float("-inf")))
+        zmax = torch.nn.functional.max_pool2d(
+            z[:, None], kernel_size=2 * ENRICH_RADIUS + 1, stride=1, padding=ENRICH_RADIUS
+        )[:, 0]
+        bright = zmax > bright_threshold
+        del z, zmax
+        bright_valid = (bright & valid).sum((1, 2)).double()
+        valid_total = valid.sum((1, 2)).double()
+        fid = fslot[crystal]
+        centre = torch.round(positions).to(torch.long)
+        rr = centre[:, 0].clamp(0, H - 1)
+        cc = centre[:, 1].clamp(0, W - 1)
+        keep = valid[fid, rr, cc]
+        keep_total = torch.zeros(C, dtype=torch.float64, device=dev).index_add_(0, crystal, keep.double())
+        n_bright = torch.zeros(C, dtype=torch.float64, device=dev).index_add_(
+            0, crystal, (bright[fid, rr, cc] & keep).double()
+        )
+        del bright
+        p_rate = bright_valid[fslot] / valid_total[fslot].clamp_min(1.0)
+        n_keep = keep_total.clamp_min(1.0)
+        enrichment = torch.where(
+            p_rate > 0, (n_bright / n_keep) / p_rate, torch.where(n_bright > 0, torch.inf, 0.0)
+        )
+        lam = n_keep * p_rate
+        tail = torch.special.gammainc(n_bright.float(), lam.float()).double()
+        enrich_p = torch.where(n_bright == 0, 1.0, torch.where(lam <= 0, 0.0, tail))
+
+        # 4. disk-minus-annulus integration (the step integrate)
+        radii = self._reflection_radii(qn)
+        radii = torch.stack([torch.as_tensor(r, dtype=dt, device=dev).expand(N) for r in radii], dim=1)
+        extent = math.ceil(float(radii[:, 2].max())) if N else 0  # sync
+        raw = torch.stack([m[0] + m[3].to(dt) for m in maps])
+        var_maps = torch.stack([m[1] for m in maps])
+        mean_maps = torch.stack([m[3].to(dt) for m in maps])
+        ig = integrate_step(
+            Ragged(positions, torch.tensor(offsets, device=dev), sizes),
+            fslot,
+            radii,
+            raw,
+            var_maps,
+            mean_maps,
+            valid,
+            IntegrateParams(self._adu_per_photon(), float(self._bg_annulus_pixels or 0.0), extent),
+        )
+        del raw, mean_maps
+        stored = torch.isfinite(ig.sigma)
+
+        # 5. found peaks: their resolution (the diffraction limit) and whether a
+        # found peak explains each prediction
+        psizes = [int(r.positions.shape[0]) for r in results]
+        peaks = torch.cat([r.positions for r in results]).to(dt) if sum(psizes) else positions.new_empty((0, 2))
+        peak_res = positions.new_empty(0)
+        if peaks.shape[0]:
+            if len(by_geometry) == 1:
+                peak_res = detector_to_q(peaks, geoms[0]).norm(dim=-1) * A_INV_TO_NM_INV
+            else:
+                pcid = torch.repeat_interleave(torch.arange(C, device=dev), torch.tensor(psizes, device=dev))
+                peak_res = torch.empty(peaks.shape[0], dtype=dt, device=dev)
+                for ks in by_geometry.values():
+                    rows = torch.isin(pcid, torch.tensor(ks, device=dev))
+                    peak_res[rows] = detector_to_q(peaks[rows], geoms[ks[0]]).norm(dim=-1) * A_INV_TO_NM_INV
+        explained = torch.zeros(N, dtype=torch.bool, device=dev)
+        if N and peaks.shape[0]:
+            R, P = max(sizes), max(psizes)
+            pred_pad = positions.new_zeros((C, R, 2))
+            peak_pad = positions.new_full((C, P, 2), 1e9)
+            row = torch.arange(N, device=dev) - torch.tensor(offsets[:-1], device=dev)[crystal]
+            pred_pad[crystal, row] = positions
+            poff = [0]
+            for n in psizes:
+                poff.append(poff[-1] + n)
+            pcrys = torch.repeat_interleave(torch.arange(C, device=dev), torch.tensor(psizes, device=dev))
+            prow = torch.arange(peaks.shape[0], device=dev) - torch.tensor(poff[:-1], device=dev)[pcrys]
+            peak_pad[pcrys, prow] = peaks
+            near = torch.empty((C, R), dtype=dt, device=dev)
+            step = max(1, (2**27) // max(R * P, 1))
+            for c0 in range(0, C, step):
+                near[c0 : c0 + step] = torch.cdist(pred_pad[c0 : c0 + step], peak_pad[c0 : c0 + step]).amin(2)
+            explained = near[crystal, row] < EXPLAINED_RADIUS_PX
+
+        # 6. the per-crystal decisions on the host, from one transfer
+        per_refl = torch.stack(
+            [ig.sigma.double(), ig.intensity.double(), qn.double(), explained.double()]
+        ).cpu().numpy()
+        per_crys = torch.stack([eta, n_bright, enrichment, enrich_p]).cpu().numpy()
+        peak_host = peak_res.double().cpu()
+        indexed_host = [r.indexed_mask.cpu() for r in results]
+        kept_idx = torch.where(stored)[0]  # sync: the stored reflections, compacted
+        kept = dict(
+            hkl=hkl[kept_idx], positions=positions[kept_idx], intensities=ig.intensity[kept_idx],
+            sigmas=ig.sigma[kept_idx], peak=ig.peak[kept_idx], background=ig.background[kept_idx],
+            n_pixels=ig.n_pixels[kept_idx], bg_model=ig.bg_model[kept_idx], bg_model_var=ig.bg_model_var[kept_idx],
+            n_pixels_total=ig.n_total[kept_idx], n_masked=ig.n_masked[kept_idx],
+        )
+        import numpy as np
+
+        sig_h, int_h, res_h, expl_h = per_refl
+        stored_h = np.isfinite(sig_h)
+        kept_off = np.concatenate([[0], np.cumsum([stored_h[offsets[k]:offsets[k + 1]].sum() for k in range(C)])]).astype(int)
+        poff = [0]
+        for n in psizes:
+            poff.append(poff[-1] + n)
+        for k, result in enumerate(results):
+            s, e = offsets[k], offsets[k + 1]
+            result.mosaicity = float(per_crys[0, k])
+            result.n_bright = int(per_crys[1, k])
+            result.enrichment = float(per_crys[2, k])
+            result.enrich_p = float(per_crys[3, k])
+            if enrich_alpha is not None and result.enrich_p > enrich_alpha:
+                continue
+            if e == s:
+                result.predicted_hkl = hkl[s:e]
+                result.predicted_positions = positions[s:e]
+                for name in ("intensities", "sigmas", "peak", "background", "n_pixels", "bg_model",
+                             "bg_model_var", "n_pixels_total", "n_masked"):
+                    setattr(result, "predicted_" + name, ex0.new_empty(0))
+                continue
+            sig, inten, res = sig_h[s:e], int_h[s:e], res_h[s:e]
+            sig_ok = np.isfinite(sig) & (sig > 0)
+            falloff = None
+            if sig_ok.any():
+                falloff = falloff_resolution_limit(
+                    torch.from_numpy(res[sig_ok]).to(dt) * A_INV_TO_NM_INV,
+                    torch.from_numpy(inten[sig_ok]).to(dt) / torch.from_numpy(sig[sig_ok]).to(dt),
+                    target=self.integrate.resolution_isigma,
+                    nbins=self.integrate.resolution_nbins,
+                    min_refl=self.integrate.resolution_min_refl,
+                )
+            result.falloff_limit = falloff
+            pr = peak_host[poff[k]:poff[k + 1]] if psizes[k] else None
+            idx_k = torch.where(indexed_host[k])[0]
+            drl = None
+            if pr is not None and indexed_host[k].shape == pr.shape and len(idx_k):
+                top = torch.sort(pr[idx_k]).values
+                drl = float(top[-min(2, len(top))])
+            if drl is not None and falloff is not None:
+                drl = max(drl, falloff)
+            elif drl is None:
+                drl = falloff
+            if drl is None:
+                drl = float("inf")
+            result.diffraction_limit = drl
+            inner = sig_ok & (expl_h[s:e] == 0) & (res * A_INV_TO_NM_INV <= drl)
+            n_in = int(inner.sum())
+            p_un = 0.0
+            if n_in:
+                zz = float((inten[inner] / sig[inner]).sum()) / math.sqrt(n_in)
+                p_un = 0.5 * math.erfc(zz / math.sqrt(2.0))
+            result.enrich_p = max(result.enrich_p, p_un)
+            if enrich_alpha is not None and result.enrich_p > enrich_alpha:
+                continue
+            if self._profile_acc is not None:
+                f = int(slot[id(items[k][1])])
+                ex_f, var_f, val_f = maps[f][0], maps[f][1], maps[f][2]
+                pred_k = PredictedReflections(hkl[s:e], positions[s:e], q[s:e], qn[s:e])
+                self._stack_profiles(ex_f, var_f, val_f, positions[s:e], pred_k)
+            if math.isfinite(drl) and drl > 0.0:
+                q_rep = drl / A_INV_TO_NM_INV
+            elif pr is not None:
+                q_rep = float(pr.to(dt).median()) / A_INV_TO_NM_INV
+            else:
+                q_rep = 0.0
+            eta_k, wl_k = result.mosaicity, wl_host[k]
+            result.profile_radius = r_size + 0.5 * eta_k * q_rep + 0.5 * wl_k * bw * q_rep * q_rep
+            a, b = int(kept_off[k]), int(kept_off[k + 1])
+            for name, values in kept.items():
+                setattr(result, "predicted_" + name, values[a:b])
+            result._integration_positions = positions[s:e]
+            result._integration_radius = radii[s:e, 0]
+            result._integration_valid = stored[s:e]
 
     def _integrate_result(
         self,
