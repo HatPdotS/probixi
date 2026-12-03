@@ -53,15 +53,18 @@ the whole batch (A′1).
 
 | | name | shape, dtype | meaning |
 |---|---|---|---|
-| in | `offsets` | (n + 1,) i64 | crystal i's reflections are rows `offsets[i]:offsets[i+1]` |
-| in | `keys_a`, `vals_a`, `groups_a` | (total,) i64, f32, i64 | packed hkl (sorted within a crystal), intensities, resolution group |
-| in | `keys_b`, `vals_b` | (total,) i64, f32 | the partners' reflections (same layout) |
-| in | `partners` | (n, C) i32 | C partner crystals per crystal |
+| in | `offsets` | (n + 1,) i32/i64 | crystal i's reflections are rows `offsets[i]:offsets[i+1]` of both sides |
+| in | `keys_a`, `vals_a`, `groups_a` | (Ta,) i32/i64, f32/f64, i32/i64 | ASU slot or packed hkl (sorted within a crystal), intensities, resolution group (outside `0..n_groups-1`: masked) |
+| in | `keys_b`, `vals_b` | (Tb,) i32/i64, dtype of `vals_a` | the partners' reflections (same layout) |
+| in | `partners` | (n, C) i32/i64 | C partner crystals per crystal |
 | params | `n_groups` | int | |
-| out | `cc` | (n, C) f32 | mean Pearson CC over the groups |
+| out | `cc` | (n, C) dtype of `vals_a` | mean over the groups of the Pearson CC on shared reflections (a key matches the partner's first equal key); a group with under two shared or no spread adds 0 |
 | out | `novl` | (n, C) i32 | shared reflections |
 
-Both implementations read the longest run on the host.
+Items are crystals. Sums are float64 on every backend (the reference on MPS:
+float32). No host sync: the reference walks the (reflection, partner) grid in
+chunks sized by shapes, the kernels find each run's search depth themselves.
+Triton and Rust take f32 or f64 values.
 
 ### `refine_cells`: refine orientation and cell of many crystals
 

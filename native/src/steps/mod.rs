@@ -5,9 +5,11 @@ use pyo3::prelude::*;
 
 pub mod lift;
 pub mod project;
+pub mod pair_cc;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     lift::register(m)?;
     project::register(m)?;
+    pair_cc::register(m)?;
     Ok(())
 }
