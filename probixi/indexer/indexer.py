@@ -21,9 +21,16 @@ from .integrate import (
     spot_enrichment,
     unexplained_signal_p,
 )
-from .lattice import B_to_cell, cell_to_B
+from .lattice import cell_to_B
 from .predict import detector_q_max, predict_reflections
-from .refine import RefineResult, refine_cell, refine_multiframe_known_B
+from ..steps._ragged import Ragged
+from ..steps.cell_check import STEP as cell_check_step
+from ..steps.cell_check import Params as CellCheckParams
+from ..steps.refine_cells import STEP as refine_cells_step
+from ..steps.refine_cells import Params as RefineCellsParams
+from ..steps.refine_cells import dofs_of
+from .candidates import first_pass, pad_frames, rank, take
+from .refine import CELL_ROUNDS, RefineResult, refine_multiframe_known_B
 from .rocking import estimate_mosaicity
 from .seed import sphere_seed_candidates
 
@@ -358,6 +365,13 @@ class RefineConfig:
     cell_iters : int
         Levenberg-Marquardt steps per round; two rounds, with hkl reassigned
         between them.
+    cell_batch : int
+        Candidates per frame refined and checked together. The first that
+        passes, in rank order, is taken; the next ``cell_batch`` are tried
+        only for frames still without one (one host sync per such chunk).
+        On 1000 frames each of bR and PAL the first eligible candidate passed
+        in every frame that had one, since seeding builds the candidates from
+        the target cell, so one is enough.
     """
 
     lr: float = 1e-3
@@ -366,6 +380,7 @@ class RefineConfig:
     min_indexed: int = 6
     cell: bool = True
     cell_iters: int = 8
+    cell_batch: int = 1
 
 
 @dataclass(frozen=True)
@@ -731,6 +746,7 @@ class Indexer:
         self.n_directions = self.seed.n_directions or max(
             6000, round(6000 * (self.target_cell.a / 55.0) ** 2)
         )
+        self._cell_dofs = dofs_of(self.target_cell)
 
     def _cell_matches_target(
         self, cell: CellParams, target: Optional[CellParams] = None
@@ -852,23 +868,24 @@ class Indexer:
             weights_per_frame=[s[4] for s in seeded] if has_weights else None,
         )
 
-        out: dict[int, IndexResult] = {}
-        for (idx, n_peaks, q, _, _), rr in zip(seeded, results):
-            built = self._build_indexing_result(
-                rr,
-                frame_index=idx,
-                n_peaks=n_peaks,
-                positions=data[idx][0],
-                q=q,
-                intensities=data[idx][1],
-                sigmas=data[idx][2],
-                peak_bg=data[idx][4],
-                peak_npix=data[idx][5],
-                peak_nmask=data[idx][6],
-            )
-            if built is not None:
-                out[idx] = built
-        return out
+        built = self._build_indexing_results(
+            [
+                dict(
+                    result=rr,
+                    frame_index=idx,
+                    n_peaks=n_peaks,
+                    positions=data[idx][0],
+                    q=q,
+                    intensities=data[idx][1],
+                    sigmas=data[idx][2],
+                    peak_bg=data[idx][4],
+                    peak_npix=data[idx][5],
+                    peak_nmask=data[idx][6],
+                )
+                for (idx, n_peaks, q, _, _), rr in zip(seeded, results)
+            ]
+        )
+        return {s[0]: r for s, r in zip(seeded, built) if r is not None}
 
     def _seed_keep_indices(
         self, q: Tensor, intensities: Optional[Tensor]
@@ -929,106 +946,199 @@ class Indexer:
         peak_npix: Optional[Tensor] = None,
         peak_nmask: Optional[Tensor] = None,
     ) -> Optional[IndexResult]:
-        # Pick the best refined candidate whose cell matches the target, or None.
-        if result.A.shape[0] == 0:
-            return None
-        if intensities is None:
-            intensities = torch.zeros(
-                positions.shape[0], dtype=positions.dtype, device=positions.device
-            )
-        if sigmas is None:
-            sigmas = torch.zeros(
-                positions.shape[0], dtype=positions.dtype, device=positions.device
-            )
-        n_indexed = result.n_indexed
-        soft = result.soft_score
-        if self.seed.rank_sigma is not None:
-            q = self.lift(positions, frame_index=frame_index) if q is None else q
-            predicted = torch.einsum("cij,cnj->cni", result.A, result.hkl.to(result.A))
-            soft = torch.exp(
-                -((predicted - q).square().sum(-1)) / (2 * self.seed.rank_sigma**2)
-            ).sum(-1)
-        rmsd = result.rmsd
-        # Ranks by c-weighted inliers; the rmsd term, at most 1e-3, breaks near-ties
-        score = soft - rmsd / (rmsd.max().clamp_min(1e-12) * 1e3)
-        ranking = torch.argsort(score, descending=True).tolist()
-        n_indexed_host = n_indexed.tolist()
-        for cand in ranking:
-            if n_indexed_host[cand] < self.refine.min_indexed:
-                continue
-            A_cand = result.A[cand]
-            hkl_c, indexed_c = result.hkl[cand], result.indexed[cand]
-            n_c, rmsd_c = n_indexed_host[cand], float(rmsd[cand])
-            if self.refine.cell:
-                q = self.lift(positions, frame_index=frame_index) if q is None else q
-                A_cand, hkl_c, indexed_c, n_c, rmsd_c = self._refine_cell(
-                    A_cand, q, hkl_c, indexed_c, n_c, rmsd_c, frame_index
+        # One frame through _build_indexing_results
+        return self._build_indexing_results(
+            [
+                dict(
+                    result=result,
+                    frame_index=frame_index,
+                    n_peaks=n_peaks,
+                    positions=positions,
+                    intensities=intensities,
+                    sigmas=sigmas,
+                    q=q,
+                    peak_bg=peak_bg,
+                    peak_npix=peak_npix,
+                    peak_nmask=peak_nmask,
                 )
-            try:
-                cell = B_to_cell(A_cand)
-                B = cell_to_B(cell, device=A_cand.device, dtype=A_cand.dtype)
-                U = A_cand @ torch.linalg.inv(B)
-            except Exception:
+            ]
+        )[0]
+
+    def _build_indexing_results(self, frames: list[dict]) -> list[Optional[IndexResult]]:
+        # Each frame's best refined candidate whose cell matches the target, or None.
+        # Speculate and select (docs/design/pure-cores.md): the next cell_batch
+        # eligible candidates of every frame are refined (refine_cells) and checked
+        # (cell_check) at once, and each frame takes its first that passes, in rank
+        # order. A candidate keeps its refinement only if that improved it, left at
+        # least min_indexed peaks and still matches; otherwise its Adam solution is
+        # checked. One host sync per chunk, two to build the results.
+        out: list[Optional[IndexResult]] = [None] * len(frames)
+        fr = [d for d in frames if d["result"].A.shape[0] > 0]
+        live = [i for i, d in enumerate(frames) if d["result"].A.shape[0] > 0]
+        if not fr:
+            return out
+        F = len(fr)
+        A0 = fr[0]["result"].A
+        device, dtype = A0.device, A0.dtype
+        min_indexed = self.refine.min_indexed
+        for d in fr:
+            n = d["positions"].shape[0]
+            for key in ("intensities", "sigmas"):
+                if d.get(key) is None:
+                    d[key] = torch.zeros(n, dtype=d["positions"].dtype, device=d["positions"].device)
+            if d.get("q") is None and (self.refine.cell or self.seed.rank_sigma is not None):
+                d["q"] = self.lift(d["positions"], frame_index=d["frame_index"])
+
+        softs = []
+        for d in fr:
+            rr = d["result"]
+            soft = rr.soft_score
+            if self.seed.rank_sigma is not None:
+                predicted = torch.einsum("cij,cnj->cni", rr.A, rr.hkl.to(rr.A))
+                soft = torch.exp(
+                    -((predicted - d["q"]).square().sum(-1)) / (2 * self.seed.rank_sigma**2)
+                ).sum(-1)
+            softs.append(soft)
+        soft, valid = pad_frames(softs)
+        rmsd, _ = pad_frames([d["result"].rmsd for d in fr])
+        n_indexed, _ = pad_frames([d["result"].n_indexed for d in fr])
+        A_pad, _ = pad_frames([d["result"].A for d in fr])
+        ranked = rank(soft, rmsd, n_indexed, valid, min_indexed)
+
+        tc = self.target_cell
+        check_params = CellCheckParams(
+            (tc.a, tc.b, tc.c, tc.alpha, tc.beta, tc.gamma),
+            self.cell_match.edge_tolerance,
+            self.cell_match.angle_tolerance_rad,
+        )
+        cell_params = RefineCellsParams(
+            self._cell_dofs,
+            self.q_tolerance,
+            self.refine.cell_iters,
+            CELL_ROUNDS,
+            self.cell_match.edge_tolerance,
+            self.cell_match.angle_tolerance_rad,
+        )
+        R = max(1, int(self.refine.cell_batch))
+        K = A_pad.shape[1]
+        sizes = [int(d["positions"].shape[0]) for d in fr]
+        wavelengths = [float(self._geometry_at(d["frame_index"])["wavelength"]) for d in fr]
+        frame_ids = torch.arange(F, device=device)[:, None]
+        resolved = torch.zeros(F, dtype=torch.bool, device=device)
+        pick_chunk = torch.full((F,), -1, dtype=torch.long, device=device)
+        pick_col = torch.zeros(F, dtype=torch.long, device=device)
+        chunks = []
+        for start in range(0, K, R):
+            index, real = take(ranked, start, R)
+            A_c = A_pad[frame_ids, index].reshape(F * R, 3, 3)
+            refined = None
+            if self.refine.cell:
+                hkls, sels, qs = [], [], []
+                for f, d in enumerate(fr):
+                    rr = d["result"]
+                    k_f = index[f].clamp_max(rr.A.shape[0] - 1)
+                    hkls.append(rr.hkl[k_f].reshape(-1, 3))
+                    sels.append(rr.indexed[k_f].reshape(-1))
+                    qs.append(d["q"].expand(R, -1, -1).reshape(-1, 3))
+                csizes = [n for n in sizes for _ in range(R)]
+                refined = refine_cells_step(
+                    A_c,
+                    Ragged.from_sizes(torch.cat(qs), csizes),
+                    Ragged.from_sizes(torch.cat(hkls), csizes),
+                    Ragged.from_sizes(torch.cat(sels), csizes),
+                    torch.tensor([w for w in wavelengths for _ in range(R)], dtype=torch.float64).to(
+                        device, non_blocking=True
+                    ),
+                    cell_params,
+                )
+                crystal = torch.repeat_interleave(
+                    torch.arange(F * R), torch.tensor(csizes)
+                ).to(device, non_blocking=True)
+                n_refined = torch.zeros(F * R, dtype=torch.long, device=device).index_add_(
+                    0, crystal, refined.indexed.values.to(torch.long)
+                )
+                A_r = refined.A.to(dtype)
+                checked = cell_check_step(torch.cat([A_r, A_c]), check_params)
+                C = F * R
+                keep = (
+                    ~refined.dead & refined.improved & (n_refined >= min_indexed) & checked.match[:C]
+                ).view(F, R)
+                match = torch.where(keep, checked.match[:C].view(F, R), checked.match[C:].view(F, R))
+            else:
+                n_refined = None
+                keep = torch.zeros(F, R, dtype=torch.bool, device=device)
+                checked = cell_check_step(A_c, check_params)
+                match = checked.match.view(F, R)
+            col, hit = first_pass(real & match & ~resolved[:, None])
+            pick_chunk = torch.where(hit, len(chunks), pick_chunk)
+            pick_col = torch.where(hit, col, pick_col)
+            chunks.append((index, refined, keep, checked, n_refined))
+            resolved |= hit
+            if bool((resolved | (ranked.n_eligible <= start + R)).all()):  # the chunk's sync
+                break
+
+        picks = torch.stack([pick_chunk, pick_col]).tolist()  # sync
+        rows = []
+        for f in range(F):
+            j, c = picks[0][f], picks[1][f]
+            if j < 0:
                 continue
-            if not self._cell_matches_target(cell):
-                continue
-            return IndexResult(
-                frame_index=frame_index,
-                n_peaks=n_peaks,
-                n_indexed=n_c,
-                rmsd=rmsd_c,
-                A=A_cand,
+            index, refined, keep, checked, n_refined = chunks[j]
+            k, cand, rr = f * R + c, index[f, c], fr[f]["result"]
+            # the kept refinement's values, else the Adam candidate's; the original
+            # candidates' checks follow the refined ones (offset F R) when refined
+            off = F * R if refined is not None else 0
+            kept = keep[f, c]
+            n, rm, cell = rr.n_indexed[cand], rr.rmsd[cand], checked.cell[off + k]
+            if refined is not None:
+                n = torch.where(kept, n_refined[k], n)
+                rm = torch.where(kept, refined.rmsd[k].to(rm.dtype), rm)
+                cell = torch.where(kept, checked.cell[k], cell)
+            host = torch.cat(
+                [torch.stack([kept.to(torch.float64), n.to(torch.float64), rm.to(torch.float64)]),
+                 cell.to(torch.float64),
+                 cand.to(torch.float64).view(1)]
+            )
+            rows.append((f, j, c, k, off, host))
+        if not rows:
+            return out
+        values = torch.stack([r[-1] for r in rows]).tolist()  # sync
+        adu = self._adu_per_photon()
+        for (f, j, c, k, off, _), (kept, n, rm, a, b, cc, al, be, ga, cand) in zip(rows, values):
+            index, refined, keep, checked, n_refined = chunks[j]
+            d = fr[f]
+            rr = d["result"]
+            cand = int(cand)
+            if kept:
+                A = refined.A[k].to(dtype)
+                hkl = refined.hkl.runs()[k].to(torch.long)
+                indexed = refined.indexed.runs()[k]
+                B, U = checked.B[k], checked.U[k]
+            else:
+                A = rr.A[cand]
+                hkl, indexed = rr.hkl[cand], rr.indexed[cand]
+                B, U = checked.B[off + k], checked.U[off + k]
+            out[live[f]] = IndexResult(
+                frame_index=d["frame_index"],
+                n_peaks=d["n_peaks"],
+                n_indexed=int(n),
+                rmsd=float(rm),
+                A=A,
                 U=U,
                 B=B,
-                cell=cell,
-                indexed_mask=indexed_c,
-                hkl=hkl_c,
-                positions=positions,
-                intensities=intensities,
-                sigmas=sigmas,
-                loss_history=result.history,
-                peak_background_sum=peak_bg,
-                peak_n_pixels=peak_npix,
-                peak_n_masked=peak_nmask,
-                adu_per_photon=self._adu_per_photon(),
+                cell=CellParams(a=a, b=b, c=cc, alpha=al, beta=be, gamma=ga),
+                indexed_mask=indexed,
+                hkl=hkl,
+                positions=d["positions"],
+                intensities=d["intensities"],
+                sigmas=d["sigmas"],
+                loss_history=rr.history,
+                peak_background_sum=d.get("peak_bg"),
+                peak_n_pixels=d.get("peak_npix"),
+                peak_n_masked=d.get("peak_nmask"),
+                adu_per_photon=adu,
             )
-        return None
-
-    def _refine_cell(
-        self,
-        A: Tensor,
-        q: Tensor,
-        hkl: Tensor,
-        indexed: Tensor,
-        n_indexed: int,
-        rmsd: float,
-        frame_index: Optional[int] = None,
-    ) -> tuple[Tensor, Tensor, Tensor, int, float]:
-        # Keeps the Adam solution unless LM improves it and still matches the target
-        out = refine_cell(
-            A,
-            q,
-            hkl,
-            indexed,
-            self.target_cell,
-            self.q_tolerance,
-            iters=self.refine.cell_iters,
-            edge_tolerance=self.cell_match.edge_tolerance,
-            angle_tolerance_rad=self.cell_match.angle_tolerance_rad,
-            wavelength=float(self._geometry_at(frame_index)["wavelength"]),
-        )
-        if out is None:
-            return A, hkl, indexed, n_indexed, rmsd
-        A_r, hkl_r, indexed_r, rmsd_r, improved = out
-        n_r = int(indexed_r.sum())
-        if not improved or n_r < self.refine.min_indexed:
-            return A, hkl, indexed, n_indexed, rmsd
-        try:
-            if not self._cell_matches_target(B_to_cell(A_r)):
-                return A, hkl, indexed, n_indexed, rmsd
-        except Exception:
-            return A, hkl, indexed, n_indexed, rmsd
-        return A_r, hkl_r, indexed_r, n_r, rmsd_r
+        return out
 
     def _positions_from_frame(self, r: PeakResult) -> tuple[Optional[Tensor], ...]:
         # Pull kept peak-blob centroids and photometry off a PeakResult
