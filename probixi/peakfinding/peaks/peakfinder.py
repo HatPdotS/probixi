@@ -21,6 +21,7 @@ from .blobs import (
     filter_blobs,
     label_connected_components,
     mask_touch_counts,
+    mask_touch_counts_at,
     select_blobs,
 )
 from .neighborhood import (
@@ -638,7 +639,12 @@ class PeakFinder:
         if kernel is not None:
             result = kernel.extract(self, binary, scores, frame_index, mask)
             if result is not None:
-                touch = mask_touch_counts(result.labels, len(result.stats), mask)
+                fg = getattr(result, "_foreground", None)
+                touch = (
+                    mask_touch_counts_at(result.labels, len(result.stats), mask, fg)
+                    if fg is not None
+                    else mask_touch_counts(result.labels, len(result.stats), mask)
+                )
                 result.stats.n_masked = touch
                 result.kept_stats.n_masked = touch[result.keep]
                 return result

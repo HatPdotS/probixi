@@ -428,4 +428,5 @@ def extract(finder, binary, scores, frame_index, mask):
         mean=scores["mean_eff"],
     )
     result.kept_stats = stats_from(ibuf[1], fbuf[1], n_keep, has_resp)
+    result._foreground = fg  # every pixel a blob holds, for mask_touch_counts_at
     return result

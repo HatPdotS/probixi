@@ -60,3 +60,41 @@ def test_disk_overlaps_over_frames_equal_one_call_per_frame():
     assert torch.equal(together, torch.cat(alone))
     with pytest.raises(ValueError):
         disk_overlap_counts(torch.cat(frames), torch.cat(radii), torch.cat(panels), [1, 2])
+
+
+def test_disk_overlaps_match_a_brute_force_count():
+    # a disk pixel is shared when another disk on the same panel covers it
+    g = torch.Generator().manual_seed(5)
+    pos = torch.rand(120, 2, generator=g) * 40 - 3
+    rad = 1.5 + torch.rand(120, generator=g) * 3
+    pan = (torch.rand(120, generator=g) * 2).long()
+    got = disk_overlap_counts(pos, rad, pan)
+    c = pos.round().long()
+    want = []
+    for i in range(120):
+        e = int(rad[i].ceil())
+        n = 0
+        for dr in range(-e, e + 1):
+            for dc in range(-e, e + 1):
+                if dr * dr + dc * dc > rad[i] ** 2:
+                    continue
+                r, cc = c[i, 0] + dr, c[i, 1] + dc
+                others = (pan == pan[i]) & ((r - c[:, 0]) ** 2 + (cc - c[:, 1]) ** 2 <= rad**2)
+                others[i] = False
+                n += bool(others.any())
+        want.append(n)
+    assert got.tolist() == want
+
+
+def test_mask_touch_counts_from_the_foreground_equal_the_full_scan():
+    from probixi.peakfinding.peaks.blobs import mask_touch_counts, mask_touch_counts_at
+
+    g = torch.Generator().manual_seed(6)
+    H, W = 50, 70
+    valid = torch.rand(H, W, generator=g) > 0.05
+    valid[:, 0] = False
+    labels = torch.zeros(H, W, dtype=torch.long)
+    fg = torch.randperm(H * W, generator=g)[:600]
+    labels.view(-1)[fg] = torch.randint(1, 40, (600,), generator=g)
+    labels.view(-1)[fg[:5]] = 45  # labels beyond n_blobs are not counted
+    assert torch.equal(mask_touch_counts_at(labels, 40, valid, fg), mask_touch_counts(labels, 40, valid))

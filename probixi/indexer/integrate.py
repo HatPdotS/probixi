@@ -29,7 +29,8 @@ def disk_overlap_counts(
 ) -> Tensor:
     # Per centre: disk pixels shared with another disk on its panel; radius () or (N,).
     # group_sizes (host): consecutive runs of centres (frames) that never share a
-    # pixel with another run; each block is compared with its own runs only
+    # pixel with another run. Every disk pixel is keyed by (run, panel, row, col);
+    # a pixel is shared where its key occurs more than once.
     if positions.ndim != 2 or positions.shape[1] != 2:
         raise ValueError("positions must have shape (N, 2)")
     device = positions.device
@@ -37,54 +38,38 @@ def disk_overlap_counts(
     radius = radius.expand(len(positions)) if radius.ndim == 0 else radius
     if len(radius) and (not bool(torch.isfinite(radius).all()) or radius.min() <= 0):
         raise ValueError("integration radius must be finite and positive")
+    n_all = len(positions)
+    if group_sizes is not None and sum(group_sizes) != n_all:
+        raise ValueError("group_sizes must add up to the number of centres")
+    if n_all == 0:
+        return torch.zeros(0, dtype=torch.long, device=device)
     centre = positions.round().long()
-    r_max = float(radius.max()) if len(radius) else 1.0
+    r_max = float(radius.max())
     dr, dc, r2 = _stamp_offsets(math.ceil(r_max), device)
     disk = r2[None] <= radius[:, None] ** 2
     pr = centre[:, 0, None] + dr
     pc = centre[:, 1, None] + dc
-    covered = torch.zeros(pr.shape, dtype=torch.long, device=device)
-    far = 1 << 40
-    n_all = len(centre)
-    if group_sizes is not None:
-        ends, total = [], 0
-        for g in group_sizes:
-            total += g
-            ends.append(total)
-        if total != n_all:
-            raise ValueError("group_sizes must add up to the number of centres")
-        import bisect
-
-        group = torch.repeat_interleave(
-            torch.arange(len(group_sizes), device=device), torch.tensor(group_sizes, device=device), output_size=n_all
+    group = (
+        torch.repeat_interleave(
+            torch.arange(len(group_sizes), device=device),
+            torch.tensor(group_sizes, device=device),
+            output_size=n_all,
         )
-    for start in range(0, n_all, 512):
-        stop = min(start + 512, n_all)
-        lo, hi = 0, n_all
-        if group_sizes is not None:  # the runs this block's centres belong to
-            k0 = bisect.bisect_right(ends, start)
-            k1 = bisect.bisect_right(ends, stop - 1)
-            lo = ends[k0 - 1] if k0 else 0
-            hi = ends[k1]
-        block = centre[start:stop]
-        others = centre[lo:hi]
-        d2 = (block[:, None] - others[None]).square().sum(-1)
-        reach = (radius[start:stop, None] + radius[None, lo:hi]) ** 2
-        row = torch.arange(len(block), device=device)
-        d2[row, start - lo + row] = far  # ignore self-distance
-        if panels is not None:
-            d2.masked_fill_(panels[start:stop, None] != panels[None, lo:hi], far)
-        if group_sizes is not None:  # a block may span frames: no pairs across them
-            d2.masked_fill_(group[start:stop, None] != group[None, lo:hi], far)
-        i, j = (d2 <= reach).nonzero(as_tuple=True)
-        if len(i):
-            i = i + start
-            j = j + lo
-            inside = (pr[i] - centre[j, 0, None]) ** 2 + (
-                pc[i] - centre[j, 1, None]
-            ) ** 2 <= radius[j, None] ** 2
-            covered.index_add_(0, i, (inside & disk[i]).long())
-    return ((covered > 0) & disk).sum(1)
+        if group_sizes is not None
+        else torch.zeros(n_all, dtype=torch.long, device=device)
+    )
+    panel = panels.long() if panels is not None else torch.zeros(n_all, dtype=torch.long, device=device)
+    # one key per (run, panel, row, col), every term made non-negative
+    r0, c0 = pr.min(), pc.min()
+    rows = pr.max() - r0 + 1
+    cols = pc.max() - c0 + 1
+    n_panel = panel.max() - panel.min() + 1
+    owner = group * n_panel + (panel - panel.min())
+    key = (owner[:, None] * rows + (pr - r0)) * cols + (pc - c0)
+    key = torch.where(disk, key, -1)  # pixels outside a disk share nothing
+    _, inverse, counts = torch.unique(key.flatten(), return_inverse=True, return_counts=True)
+    shared = (counts[inverse] > 1).reshape(key.shape) & disk
+    return shared.sum(1)
 
 
 @torch.no_grad()

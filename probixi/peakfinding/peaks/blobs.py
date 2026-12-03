@@ -190,6 +190,26 @@ def mask_touch_counts(labels: Tensor, n_blobs: int, valid: Tensor) -> Tensor:
     return out[1:]
 
 
+def mask_touch_counts_at(labels: Tensor, n_blobs: int, valid: Tensor, fg: Tensor) -> Tensor:
+    """:func:`mask_touch_counts` from the foreground pixels ``fg`` (flat indices,
+    every pixel a blob can hold): each tests its 3 x 3 neighbourhood in ``valid``
+    directly, instead of a dilation of the whole mask and a scan of the labels."""
+    H, W = valid.shape
+    fg = fg.reshape(-1)
+    r, c = fg // W, fg % W
+    bad = torch.zeros(fg.shape, dtype=torch.bool, device=fg.device)
+    for dr in (-1, 0, 1):
+        for dc in (-1, 0, 1):
+            rr, cc = r + dr, c + dc
+            off = (rr < 0) | (rr >= H) | (cc < 0) | (cc >= W)
+            bad |= off | ~valid[rr.clamp(0, H - 1), cc.clamp(0, W - 1)]
+    lbl = labels.reshape(-1)[fg].long()
+    blob = (lbl > 0) & (lbl <= n_blobs)
+    out = torch.zeros(n_blobs + 1, dtype=torch.long, device=labels.device)
+    out.scatter_add_(0, torch.where(blob, lbl, 0), (bad & blob).long())
+    return out[1:]
+
+
 @torch.no_grad()
 def compute_blob_stats(
     labels: Tensor,
