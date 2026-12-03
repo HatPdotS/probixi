@@ -7,11 +7,13 @@ pub mod lift;
 pub mod project;
 pub mod pair_cc;
 pub mod cell_check;
+pub mod refine_cells;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     lift::register(m)?;
     project::register(m)?;
     pair_cc::register(m)?;
     cell_check::register(m)?;
+    refine_cells::register(m)?;
     Ok(())
 }

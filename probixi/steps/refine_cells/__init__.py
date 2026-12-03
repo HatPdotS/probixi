@@ -19,6 +19,9 @@ parameter, and the hkl reassigned between rounds. Float64 throughout.
   system or a non-finite result: discard the crystal's output).
 
 Items are crystals. No host sync; the driver reads ``dead`` and ``improved``.
+Every backend computes in float64: the reference on the device of its
+inputs, the Triton kernel on CUDA (one program per crystal) and the Rust kernel
+on the CPU (one task per crystal, peaks in float32 or float64).
 """
 
 from __future__ import annotations
@@ -67,7 +70,7 @@ def dofs_of(cell) -> tuple:
 STEP = Step(
     "refine_cells",
     reference="probixi.steps.refine_cells.reference:refine_cells",
-    backends={"triton": "probixi.steps.refine_cells.triton"},
+    backends={"triton": "probixi.steps.refine_cells.triton", "rust": "probixi.steps.refine_cells.rust"},
     items="crystals",
     item_args=("A", "q", "hkl", "indexed", "wavelength"),
     compare=dict(A=Close(), rmsd=Close(), hkl=Exact(), indexed=Exact(), improved=Exact(), dead=Exact()),
