@@ -12,4 +12,5 @@ STEPS = {
     "refine_cells": "probixi.steps.refine_cells",
     "cell_check": "probixi.steps.cell_check",
     "cap_peaks": "probixi.steps.cap_peaks",
+    "select_seed_peaks": "probixi.steps.select_seed_peaks",
 }

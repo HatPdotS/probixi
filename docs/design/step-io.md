@@ -137,7 +137,7 @@ All in `indexer/candidates.py`, on padded (F, K) tensors, with no sync.
 | function (today) | inputs | outputs | note |
 |---|---|---|---|
 | `_cap_peak_data` | positions (N, 2), intensities, sigmas, weights, bg sum, n_pixels, n_masked (N,), each optional; `max_index_peaks` (None by default) | the same seven, the brightest `cap` | registered: `cap_peaks(positions, intensities, sigmas, weights, peak_bg, peak_npix, peak_nmask, Params(cap))`, each a `Ragged` over frames (or None), items frames, output sizes `min(N_f, cap)` from the host sizes; ties in peak order, NaN brightest. Reference, Triton (CUDA) and Rust (CPU), bit for bit; `Indexer._cap_peak_data` and `_cap_frames` are its facades |
-| `_seed_keep_indices` | q (N, 3), intensities (N,) or None; `max_seed_peaks` 80 | index (≤ 80,) i64 or None | brightest, else the lowest \|q\| |
+| `_seed_keep_indices` | q (N, 3), intensities (N,) or None; `max_seed_peaks` 80 | index (≤ 80,) i64 or None | brightest, else the lowest \|q\|. Registered: step `select_seed_peaks(q, intensities, Params(cap)) → (index, capped)`, items frames: `index` is `arange(N)` where nothing is dropped (the facade's None), else the cap best, equal keys in index order; reference, Triton and Rust in f32/f64 |
 
 ### `batch-pipeline` only
 

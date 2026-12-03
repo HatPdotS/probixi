@@ -9,6 +9,7 @@ pub mod pair_cc;
 pub mod cell_check;
 pub mod refine_cells;
 pub mod cap_peaks;
+pub mod select_seed_peaks;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     lift::register(m)?;
@@ -17,5 +18,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     cell_check::register(m)?;
     refine_cells::register(m)?;
     cap_peaks::register(m)?;
+    select_seed_peaks::register(m)?;
     Ok(())
 }
