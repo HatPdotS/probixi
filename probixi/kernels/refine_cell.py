@@ -29,6 +29,13 @@ def finite(v):
 
 
 @triton.jit
+def maxnan(x, y):
+    # torch.maximum and clamp_min: NaN if either is (tl.maximum drops a NaN by default),
+    # so a crystal without inliers keeps the reference's NaN weights and takes no step
+    return tl.maximum(x, y, propagate_nan=tl.PropagateNan.ALL)
+
+
+@triton.jit
 def mm(a00, a01, a02, a10, a11, a12, a20, a21, a22, b00, b01, b02, b10, b11, b12, b20, b21, b22):
     return (
         a00 * b00 + a01 * b10 + a02 * b20,
@@ -73,7 +80,7 @@ def inv3(a00, a01, a02, a10, a11, a12, a20, a21, a22):
 @triton.jit
 def rotation(x, y, z):
     # Rodrigues R = I + a K + b K^2 and the left Jacobian J = I + b K + c K^2, row-major
-    t2 = tl.maximum(x * x + y * y + z * z, 1.0e-24)
+    t2 = maxnan(x * x + y * y + z * z, 1.0e-24)
     t = lib.sqrt(t2)
     half = lib.sin(0.5 * t)
     a = lib.sin(t) / t
@@ -126,7 +133,7 @@ def basis(a, b, c, al, be, ga):
     cy = c * qy
     cz2 = c * c - cx * cx - cy * cy
     live = cz2 >= 1.0e-12
-    cz = tl.where(live, lib.sqrt(tl.maximum(cz2, 1.0e-12)), 1.0e-6)
+    cz = tl.where(live, lib.sqrt(maxnan(cz2, 1.0e-12)), 1.0e-6)
     dcy_al = -c * sa / sg
     dcy_be = c * sb * cg / sg
     dcy_ga = c * (cb - ca * cg) / (sg * sg)
@@ -268,7 +275,7 @@ def peaks(Q, HKL, SEL, row, valid):
 def khat(qx, qy, qz, bz, has_k):
     # unit scattered-beam direction of q + s0 / lambda; zero without a wavelength
     kz = qz + bz
-    norm = tl.maximum(lib.sqrt(qx * qx + qy * qy + kz * kz), 1.0e-12)
+    norm = maxnan(lib.sqrt(qx * qx + qy * qy + kz * kz), 1.0e-12)
     return (
         tl.where(has_k, qx / norm, 0.0),
         tl.where(has_k, qy / norm, 0.0),
@@ -392,7 +399,7 @@ def kernel(
     n = tl.load(SPAN + cr * 2 + 1)
     wl = tl.load(WL + cr)
     has_k = wl > 0.0
-    bz = tl.where(has_k, 1.0 / tl.maximum(wl, 1.0e-30), 0.0)
+    bz = tl.where(has_k, 1.0 / maxnan(wl, 1.0e-30), 0.0)
     pv = tl.arange(0, 16)
     pr = pv[:, None]
     pc = pv[None, :]
@@ -440,9 +447,9 @@ def kernel(
 
     # residuals across and along the beam are whitened by their initial RMS
     perp, par, _, ns = stats(Q, HKL, SEL, off, n, bz, has_k, a00, a01, a02, a10, a11, a12, a20, a21, a22, CHUNK)
-    s_par = tl.maximum(lib.sqrt(par / ns), 1.0e-9)
-    s_perp = tl.maximum(lib.sqrt(perp / ns / tl.where(has_k, 2.0, 3.0)), 1.0e-9)
-    s_perp = tl.where(has_k, tl.maximum(s_perp, s_par / 100.0), s_perp)
+    s_par = maxnan(lib.sqrt(par / ns), 1.0e-9)
+    s_perp = maxnan(lib.sqrt(perp / ns / tl.where(has_k, 2.0, 3.0)), 1.0e-9)
+    s_perp = tl.where(has_k, maxnan(s_perp, s_par / 100.0), s_perp)
     before = (perp / (s_perp * s_perp) + par / (s_par * s_par)) / (4.0 * ns)
     w_perp = 1.0 / (s_perp * s_perp)
     w_par = 1.0 / (s_par * s_par) - w_perp
