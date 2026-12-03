@@ -24,6 +24,7 @@ _LAZY = {
     "__version__": "._version",
     "SCHEMA_VERSION": "._compat",
     "TORCHSX_VERSION": "._compat",
+    "env": "._env",
 }
 
 __all__ = list(_LAZY)

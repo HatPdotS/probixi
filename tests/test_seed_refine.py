@@ -416,8 +416,13 @@ def test_kernel_refines_frames_above_128_peaks_like_the_reference():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_a_frame_beyond_the_kernel_goes_alone_to_the_reference(monkeypatch):
-    import probixi.indexer.refine as refine_module
+def test_a_frame_beyond_the_kernel_sends_its_batch_to_the_reference_as_a_fallback(
+    monkeypatch,
+):
+    # no selection by size: the kernel takes the batch or the batch falls back,
+    # counted and warned about, until the kernel loops over chunks of peaks
+    import probixi.steps.refine_orientations.triton as kernel_side
+    from probixi import steps
     from probixi.indexer.refine import (
         _axis_angle_to_rotation,
         refine_multiframe_known_B,
@@ -441,14 +446,18 @@ def test_a_frame_beyond_the_kernel_goes_alone_to_the_reference(monkeypatch):
                 ]
             )
         )
-    monkeypatch.setattr(refine_module, "_KERNEL_MAX_PEAKS", 100)
-    out = refine_multiframe_known_B(A_list, q_list)
-    with use_engine(Engine.ACCELERATED):
-        small = refine_multiframe_known_B([A_list[0], A_list[2]], [q_list[0], q_list[2]])
+    monkeypatch.setattr(kernel_side, "PEAK_CAP", 100)
+    steps.reset_counters()
+    with pytest.warns(steps.FallbackWarning, match="more than 100 peaks"):
+        out = refine_multiframe_known_B(A_list, q_list)
+    assert steps.counters()["fallbacks"][0]["items"] == 3
     with use_engine(Engine.REFERENCE):
-        (large,) = refine_multiframe_known_B([A_list[1]], [q_list[1]])
-    for o, r in zip((out[0], out[2], out[1]), (*small, large)):
+        ref = refine_multiframe_known_B(A_list, q_list)
+    for o, r in zip(out, ref):
         assert torch.equal(o.A, r.A) and torch.equal(o.hkl, r.hkl)
+    with use_engine(Engine.ACCELERATED), pytest.raises(steps.FallbackError):
+        refine_multiframe_known_B(A_list, q_list)
+    steps.reset_counters()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

@@ -12,7 +12,6 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from .kernels import select
 
 PathLike = Union[str, Path]
 
@@ -557,11 +556,12 @@ class Ambigator:
     def _correlate(self, offsets, left, right, partners, n_groups):
         keys_a, vals_a, groups_a = left
         keys_b, vals_b, _ = right
-        kernel = select("ambigator", offsets.is_cuda)
-        backend = kernel.pair_cc if kernel is not None else _pair_cc_reference
-        return backend(
-            offsets, keys_a, vals_a, groups_a, keys_b, vals_b, partners, n_groups
+        from .steps.pair_cc import STEP as pair_cc, Params
+
+        out = pair_cc(
+            offsets, keys_a, vals_a, groups_a, keys_b, vals_b, partners, Params(n_groups)
         )
+        return out.cc, out.novl
 
 
 def _format_operator(op) -> str:

@@ -335,10 +335,6 @@ def _empty_refine_result(device, dtype) -> RefineResult:
     )
 
 
-# Most peaks per frame the Triton refinement takes; a frame with more is refined by torch
-_KERNEL_MAX_PEAKS = 8192
-
-
 def refine_multiframe_known_B(
     A_init_per_frame: list[Tensor],
     q_obs_per_frame: list[Tensor],
@@ -348,60 +344,32 @@ def refine_multiframe_known_B(
     reassign_every: int = 10,
     weights_per_frame: Optional[list[Optional[Tensor]]] = None,
 ) -> list[RefineResult]:
-    # Pads to (F, K_max) candidates and (F, N_max) peaks for one batched Adam run
+    # the refine_orientations step (probixi/steps/refine_orientations)
+    from ..steps.refine_orientations import STEP, Params
+
     F = len(A_init_per_frame)
     if F == 0:
         return []
     if len(q_obs_per_frame) != F:
         raise ValueError("A_init_per_frame and q_obs_per_frame must align")
-    fits = [
-        0 < len(a) <= 128
-        and a.shape[1:] == (3, 3)
-        and 0 < len(q) <= _KERNEL_MAX_PEAKS
-        and q.shape[1:] == (3,)
-        and all(
-            t.is_cuda
-            and t.dtype == torch.float32
-            and not t.requires_grad
-            and t.device == A_init_per_frame[0].device
-            for t in (a, q)
-        )
-        for a, q in zip(A_init_per_frame, q_obs_per_frame)
-    ]
-    batch_fits = (
-        max_iters > 0
-        and reassign_every > 0
-        and (weights_per_frame is None or len(weights_per_frame) == F)
-    )
-    if batch_fits and any(fits) and not all(fits) and select("refine", True):
-        # One frame beyond the kernel would send the whole batch to torch: only it goes
-        out: dict[int, RefineResult] = {}
-        for side in (True, False):
-            idx = [f for f in range(F) if fits[f] == side]
-            part = refine_multiframe_known_B(
-                [A_init_per_frame[f] for f in idx],
-                [q_obs_per_frame[f] for f in idx],
-                q_tolerance=q_tolerance,
-                lr=lr,
-                max_iters=max_iters,
-                reassign_every=reassign_every,
-                weights_per_frame=None
-                if weights_per_frame is None
-                else [weights_per_frame[f] for f in idx],
-            )
-            out.update(zip(idx, part))
-        return [out[f] for f in range(F)]
-    kernel = select("refine", batch_fits and all(fits))
-    if kernel is not None:
-        return kernel.refine_triton(
-            A_init_per_frame,
-            q_obs_per_frame,
-            q_tolerance=q_tolerance,
-            lr=lr,
-            max_iters=max_iters,
-            reassign_every=reassign_every,
-            weights_per_frame=weights_per_frame,
-        )
+    params = Params(q_tolerance, lr, max_iters, reassign_every)
+    return list(STEP(A_init_per_frame, q_obs_per_frame, weights_per_frame, params))
+
+
+def _refine_orientations_torch(
+    A_init_per_frame: list[Tensor],
+    q_obs_per_frame: list[Tensor],
+    q_tolerance: float,
+    lr: float,
+    max_iters: int,
+    reassign_every: int,
+    weights_per_frame: Optional[list[Optional[Tensor]]],
+) -> list[RefineResult]:
+    # the reference: pads to (F, K_max) candidates and (F, N_max) peaks for one
+    # batched Adam run
+    F = len(A_init_per_frame)
+    if F == 0:
+        return []
     use_soft = weights_per_frame is not None
 
     K_per = [A.shape[0] for A in A_init_per_frame]
