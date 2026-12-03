@@ -11,4 +11,5 @@ STEPS = {
     "pair_cc": "probixi.steps.pair_cc",
     "refine_cells": "probixi.steps.refine_cells",
     "cell_check": "probixi.steps.cell_check",
+    "mask_constants": "probixi.steps.mask_constants",
 }
