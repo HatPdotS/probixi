@@ -87,7 +87,10 @@ class BlobStats:
 def label_connected_components(
     mask: Tensor,
     max_iters: int = 64,
-) -> tuple[Tensor, int]:
+    return_foreground: bool = False,
+):
+    # labels (H, W) and the blob count; with return_foreground, also the
+    # foreground pixels' flat indices in raster order (every labelled pixel)
     if mask.ndim != 2:
         raise ValueError("mask must be 2D")
     if mask.dtype != torch.bool:
@@ -102,7 +105,7 @@ def label_connected_components(
     fg = flat.nonzero(as_tuple=True)[0]
     K = int(fg.numel())
     if K == 0:
-        return out, 0
+        return (out, 0, fg) if return_foreground else (out, 0)
 
     rows = fg // W
     cols = fg % W
@@ -137,7 +140,7 @@ def label_connected_components(
     uniq, inv = torch.unique(labels, return_inverse=True)
     n_blobs = int(uniq.numel())
     out.reshape(-1)[fg] = inv + 1
-    return out, n_blobs
+    return (out, n_blobs, fg) if return_foreground else (out, n_blobs)
 
 
 def empty_stats(device: torch.device, dtype: torch.dtype) -> BlobStats:
@@ -201,13 +204,11 @@ def mask_touch_counts_at(labels: Tensor, n_blobs: int, valid: Tensor, fg: Tensor
     directly, instead of a dilation of the whole mask and a scan of the labels."""
     H, W = valid.shape
     fg = fg.reshape(-1)
-    r, c = fg // W, fg % W
-    bad = torch.zeros(fg.shape, dtype=torch.bool, device=fg.device)
-    for dr in (-1, 0, 1):
-        for dc in (-1, 0, 1):
-            rr, cc = r + dr, c + dc
-            off = (rr < 0) | (rr >= H) | (cc < 0) | (cc >= W)
-            bad |= off | ~valid[rr.clamp(0, H - 1), cc.clamp(0, W - 1)]
+    d = torch.tensor([-1, 0, 1], device=fg.device)
+    rr = (fg // W)[:, None] + d.repeat_interleave(3)[None, :]  # the 3 x 3 neighbourhood, (K, 9)
+    cc = (fg % W)[:, None] + d.repeat(3)[None, :]
+    off = (rr < 0) | (rr >= H) | (cc < 0) | (cc >= W)
+    bad = (off | ~valid[rr.clamp(0, H - 1), cc.clamp(0, W - 1)]).any(1)
     lbl = labels.reshape(-1)[fg].long()
     blob = (lbl > 0) & (lbl <= n_blobs)
     out = torch.zeros(n_blobs + 1, dtype=torch.long, device=labels.device)
@@ -226,7 +227,9 @@ def compute_blob_stats(
     var: Tensor,
     mean: Optional[Tensor] = None,
     response: Optional[Tensor] = None,
+    foreground: Optional[Tensor] = None,
 ) -> BlobStats:
+    # foreground: the labelled pixels' flat indices in raster order, when known
     if n_blobs == 0:
         return empty_stats(labels.device, excess.dtype)
 
@@ -237,7 +240,7 @@ def compute_blob_stats(
 
     # gather foreground pixels once for every scatter; bin 0 stays empty
     flat_labels_full = labels.flatten()
-    fg = flat_labels_full.nonzero(as_tuple=True)[0]
+    fg = foreground if foreground is not None else flat_labels_full.nonzero(as_tuple=True)[0]
     lbl = flat_labels_full[fg]
     flat_excess = excess.flatten()[fg]
     flat_z = z.flatten()[fg]

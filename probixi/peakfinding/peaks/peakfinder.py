@@ -648,7 +648,7 @@ class PeakFinder:
                 result.stats.n_masked = touch
                 result.kept_stats.n_masked = touch[result.keep]
                 return result
-        labels, n_blobs = label_connected_components(binary)
+        labels, n_blobs, foreground = label_connected_components(binary, return_foreground=True)
         # beyond max_peaks components the background model has failed: emit none
         if n_blobs == 0 or (self.max_peaks > 0 and n_blobs > self.max_peaks):
             return PeakResult(
@@ -670,8 +670,9 @@ class PeakFinder:
             var=var_eff,
             mean=mean_eff,
             response=scores.get("mf_max") if self.matched_filter else None,
+            foreground=foreground,
         )
-        stats.n_masked = mask_touch_counts_at(labels, n_blobs, mask, binary.reshape(-1).nonzero().reshape(-1))
+        stats.n_masked = mask_touch_counts_at(labels, n_blobs, mask, foreground)
         # with the matched filter, the size cap follows each blob's brightness
         footprint = self.matched_filter and "mf_max" in scores
         keep = filter_blobs(

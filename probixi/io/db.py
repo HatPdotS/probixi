@@ -511,7 +511,7 @@ class DuckDBOffloader(_StreamWriter):
         """
         if self._conn is None:
             raise RuntimeError("DuckDBOffloader must be used as a context manager")
-        result, crystals = _host_snapshot(result)
+        crystals = getattr(result, "crystals", [result])
         self._serial += 1
         filename, event = self._locate(result.frame_index)
         fid = frame_id(filename, event)
@@ -1010,40 +1010,6 @@ class DuckDBOffloader(_StreamWriter):
                     ],
                 )
             start = stop + 1
-
-
-#: tensors above this many values stay where they are in a host snapshot (maps)
-_SNAPSHOT_MAX = 1 << 22
-
-
-def _host_snapshot(result):
-    """``(result, crystals)`` with every device tensor of the frame and its
-    lattices on the host, moved in two transfers (one float64, one int64 buffer,
-    every value exact) instead of one sync per field."""
-    crystals = getattr(result, "crystals", None)
-    objs = [result] + (list(crystals) if crystals is not None else [])
-    found = []
-    for k, o in enumerate(objs):
-        for name, v in vars(o).items():
-            if isinstance(v, torch.Tensor) and v.device.type != "cpu" and v.numel() <= _SNAPSHOT_MAX:
-                found.append((k, name, v))
-    copies = [copy.copy(o) for o in objs]
-    if found:
-        floats = [f for f in found if f[2].is_floating_point()]
-        others = [f for f in found if not f[2].is_floating_point()]
-        for group, wide in ((floats, torch.float64), (others, torch.int64)):
-            if not group:
-                continue
-            flat = torch.cat([v.detach().reshape(-1).to(wide) for _, _, v in group]).cpu()
-            at = 0
-            for k, name, v in group:
-                n = v.numel()
-                setattr(copies[k], name, flat[at : at + n].reshape(v.shape).to(v.dtype))
-                at += n
-    if crystals is None:
-        return copies[0], [copies[0]]
-    copies[0].crystals = copies[1:]
-    return copies[0], copies[1:]
 
 
 def _to_array(t, n: int = 0, dtype=np.float64) -> np.ndarray:
