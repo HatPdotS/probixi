@@ -98,3 +98,44 @@ def test_mask_touch_counts_from_the_foreground_equal_the_full_scan():
     labels.view(-1)[fg] = torch.randint(1, 40, (600,), generator=g)
     labels.view(-1)[fg[:5]] = 45  # labels beyond n_blobs are not counted
     assert torch.equal(mask_touch_counts_at(labels, 40, valid, fg), mask_touch_counts(labels, 40, valid))
+
+
+CUDA = torch.cuda.is_available()
+
+
+@pytest.mark.skipif(not CUDA, reason="needs CUDA")
+@pytest.mark.parametrize("weighted", [True, False])
+def test_triton_seed_equals_the_reference(weighted):
+    # the kernels keep the reference's float32 products and sum in float64: the
+    # inlier weights are equal, the fitness to its last bits, and so the
+    # candidates are the same
+    from probixi.steps.seed import reference, triton as tri
+
+    cell = CellParams(a=62.0, b=62.0, c=110.0, alpha=math.pi / 2, beta=math.pi / 2, gamma=2 * math.pi / 3)
+    B = cell_to_B(cell).cuda()
+    for seed, sizes, p in [(0, (40, 7, 80, 1, 25, 0, 3), Params(0.02, 600, 30, 8, 16)),
+                           (3, (80, 80, 12, 60), Params(0.0115, 6000, 120, 32, 64)),
+                           (4, (20, 9, 29), Params(0.0115, 12000, 240, 64, 128))]:
+        qs, ws = _frames(seed, sizes, B.cpu())
+        q = Ragged.from_list([x.cuda() for x in qs], like=qs[0][:0].cuda())
+        w = Ragged.from_list([x.cuda() for x in ws], like=ws[0][:0].cuda()) if weighted else None
+        ref = STEP.run("reference", q, w, B, p)
+        got = STEP.run("triton", q, w, B, p)
+        assert torch.equal(ref.A, got.A), (seed, sizes)
+    # the two passes themselves
+    g = torch.Generator(device="cuda").manual_seed(7)
+    F, N, D, C = 3, 50, 1000, 700
+    qp = torch.randn(F, N, 3, device="cuda", generator=g) * 0.05
+    wt = torch.rand(F, N, device="cuda", generator=g)
+    sizes_t = torch.tensor([50, 31, 0], device="cuda")
+    wt[1, 31:] = 0
+    wt[2] = 0
+    qp[1, 31:] = 0
+    qp[2] = 0
+    La = torch.randn(D, 3, device="cuda", generator=g) * 40
+    total = wt.sum(1).clamp_min(1e-12)
+    torch.testing.assert_close(tri.fitness(La, qp, wt, total, sizes_t), reference.fitness(La, qp, wt, total, sizes_t),
+                               rtol=1e-12, atol=1e-12)
+    A = torch.linalg.qr(torch.randn(F, C, 3, 3, device="cuda", generator=g))[0] * 0.02
+    Ai = torch.linalg.inv_ex(A)[0]
+    assert torch.equal(tri.scores(A, Ai, qp, wt, sizes_t, 0.005), reference.scores(A, Ai, qp, wt, sizes_t, 0.005))

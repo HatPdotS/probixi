@@ -59,6 +59,7 @@ def count(params: Params, n_peaks: int) -> int:
 STEP = Step(
     "seed",
     reference="probixi.steps.seed.reference:seed",
+    backends={"triton": "probixi.steps.seed.triton"},
     items="frames",
     item_args=("q", "weights"),
     compare=dict(A=Close()),
