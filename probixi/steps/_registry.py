@@ -10,6 +10,7 @@ STEPS = {
     "refine_orientations": "probixi.steps.refine_orientations",
     "pair_cc": "probixi.steps.pair_cc",
     "frame_background": "probixi.steps.frame_background",
+    "fit_pass": "probixi.steps.fit_pass",
     "refine_cells": "probixi.steps.refine_cells",
     "cell_check": "probixi.steps.cell_check",
     "cap_peaks": "probixi.steps.cap_peaks",

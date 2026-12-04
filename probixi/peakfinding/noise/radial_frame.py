@@ -59,6 +59,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from ...steps.fit_pass import STEP as fit_pass_step
+from ...steps.fit_pass import Params as FitPassParams
 from .model import NoiseModel
 from .scale import FrameScale
 
@@ -286,8 +288,9 @@ class FrameRadialNoise(NoiseModel):
 
         The seed is the file's trimmed reference: ``s`` from ``centre`` over its
         ring mean, the variance from a photon-transfer line through ``centre``.
-        Each step is one pass over the file: every frame's ring profile is
-        refined (:meth:`_ring_fit`), and the per-pixel sums give a Fisher step for
+        Each step is one pass over the file: per batch of frames, every frame's
+        ring profile is refined and the per-pixel sums added (the step
+        ``fit_pass``), and the sums give a Fisher step for
         ``s`` and the second moment for ``r`` and ``G``. The last step also finds
         hot pixels, the local weight and the neighbour correlations.
 
@@ -360,62 +363,34 @@ class FrameRadialNoise(NoiseModel):
         hot = torch.zeros_like(valid)
         R = torch.zeros((n_frames, n_bins), dtype=f64, device=dev)
         offsets = ((0, 1), (1, 0), (1, 1), (1, -1))
+        keys = ("num", "den", "w", "ee", "mu", "x", "xx")
+        constants = FitPassParams(
+            RING_STEPS, HUBER_K, HOT_K, BRAGG_K, BRAGG_NEIGHBOUR_K, CLIP_K, RHO_CLIP, LOCAL_INNER, LOCAL_OUTER
+        )
         for step in range(steps):
             last = step == steps - 1
-            S = {
-                k: torch.zeros_like(vf64)
-                for k in ("num", "den", "w", "ee", "mu", "x", "xx")
-            }
+            total = torch.zeros((len(keys), vf64.numel()), dtype=f64, device=dev)
+            S = dict(zip(keys, total.unbind(0)))
             fitmask = valid & ~hot & (p["s"] > S_MIN)
             if last:
                 L = {k: torch.zeros_like(vf64) for k in ("l", "ll", "lv", "lone", "k")}
                 rho = torch.zeros((len(offsets), 4), dtype=f64, device=dev)
             for idx, x in batches():
-                prof, mean, var, d, wgt = self._ring_fit(x, p, fitmask)
-                R[idx] = prof.to(f64)
-                rb = prof[:, bins]
-                e = x - mean
+                # the batch's ring profiles and sums (the step fit_pass), into the pass's totals
+                out = fit_pass_step(
+                    x, p["s"], p["read"], p["cap"], fitmask, bins, n_bins, p["gain"],
+                    self.valid_mask, pid, last, constants,
+                )
+                R[idx] = out.profile.to(f64)
+                total += out.sums.to(f64)
                 if last:
-                    d3 = (d * fitmask).view(len(idx), H, W)
-                    bragg = _bragg(d3, self.valid_mask.to(f32))
-                    L["lone"] += ((d3 > HOT_K) & ~bragg).flatten(1).to(f64).sum(0)
-                    wgt = wgt * (~bragg).flatten(1).to(f32)
-                S["num"] += (wgt * rb * e / var).sum(0).to(f64)
-                S["den"] += (wgt * rb * rb / var).sum(0).to(f64)
-                S["w"] += wgt.sum(0).to(f64)
-                S["ee"] += (wgt * e * e).sum(0).to(f64)
-                S["mu"] += (wgt * mean).sum(0).to(f64)
-                S["x"] += (wgt * x).sum(0).to(f64)
-                S["xx"] += (wgt * x * x).sum(0).to(f64)
-                if last:
-                    sd = var.sqrt()
-                    ell, ell_var = self._local(
-                        e.view(len(idx), H, W), self.valid_mask, sd.view(len(idx), H, W)
-                    )
-                    L["l"] += ell.flatten(1).sum(0).to(f64)
-                    L["ll"] += (ell * ell).flatten(1).sum(0).to(f64)
-                    L["lv"] += ell_var.flatten(1).sum(0).to(f64)
+                    L["lone"] += out.lone.to(f64)
+                    L["l"] += out.local[0].to(f64)
+                    L["ll"] += out.local[1].to(f64)
+                    L["lv"] += out.local[2].to(f64)
                     L["k"] += len(idx)
                     # neighbour correlations of the background residual, same panel only
-                    z = ((e / sd).clamp(-RHO_CLIP, RHO_CLIP) * (wgt >= 1.0)).view(
-                        len(idx), H, W
-                    )
-                    ok = (wgt >= 1.0).view(len(idx), H, W)
-                    for j, (dy, dx) in enumerate(offsets):
-                        ya, yb = slice(0, H - dy), slice(dy, H)
-                        xa = slice(max(0, -dx), W - max(0, dx))
-                        xb = slice(max(0, dx), W - max(0, -dx))
-                        pair = ok[:, ya, xa] & ok[:, yb, xb]
-                        pair &= (pid[ya, xa] == pid[yb, xb]) & (pid[ya, xa] >= 0)
-                        za, zb = z[:, ya, xa], z[:, yb, xb]
-                        rho[j] += torch.stack(
-                            [
-                                (za * zb * pair).sum(),
-                                (za * za * pair).sum(),
-                                (zb * zb * pair).sum(),
-                                pair.sum(),
-                            ]
-                        ).to(f64)
+                    rho += out.rho.to(f64)
             # Fisher step for s, then the variance from the second moment
             step_s = torch.where(
                 S["den"] > 0, S["num"] / S["den"].clamp_min(1e-30), 0.0
