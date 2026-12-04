@@ -29,14 +29,27 @@ __all__ = ["Ranked", "first_pass", "pad_frames", "rank", "take"]
 def pad_frames(values: list[Tensor], fill: float = 0.0) -> tuple[Tensor, Tensor]:
     """Stack per-frame (K_f, ...) tensors into (F, K_max, ...) and a (F, K_max)
     mask of real entries; K_f are host-known shapes."""
-    k_max = max(len(v) for v in values)
+    return pad_index(values, [len(v) for v in values], fill)[:2]
+
+
+def pad_index(values: list[Tensor], sizes: list[int], fill: float = 0.0, at=None):
+    """:func:`pad_frames` by one concatenation and one scatter for all frames;
+    also returns the (frame, slot) index it scattered by, which ``at`` passes to
+    the next call over frames of the same sizes."""
+    k_max = max(sizes)
     first = values[0]
-    out = first.new_full((len(values), k_max, *first.shape[1:]), fill)
-    valid = torch.zeros(len(values), k_max, dtype=torch.bool, device=first.device)
-    for f, v in enumerate(values):
-        out[f, : len(v)] = v
-        valid[f, : len(v)] = True
-    return out, valid
+    dev = first.device
+    F = len(values)
+    out = first.new_full((F, k_max, *first.shape[1:]), fill)
+    valid = torch.zeros(F, k_max, dtype=torch.bool, device=dev)
+    if at is None:
+        total = sum(sizes)
+        sizes_t = torch.tensor(sizes, device=dev)
+        frame = torch.repeat_interleave(torch.arange(F, device=dev), sizes_t, output_size=total)
+        at = (frame, torch.arange(total, device=dev) - (sizes_t.cumsum(0) - sizes_t)[frame])
+    out[at] = torch.cat(values).to(out.dtype)
+    valid[at] = True
+    return out, valid, at
 
 
 def rank(soft: Tensor, rmsd: Tensor, n_indexed: Tensor, valid: Tensor, min_indexed: int) -> Ranked:

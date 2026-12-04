@@ -37,7 +37,7 @@ from ..steps.select_seed_peaks import STEP as select_seed_peaks_step
 from ..steps.select_seed_peaks import Params as SelectSeedPeaksParams
 from ..steps.take import STEP as take_step
 from ..steps.take import Params as TakeParams
-from .candidates import pad_frames
+from .candidates import pad_index
 from .refine import CELL_ROUNDS, RefineResult, refine_multiframe_known_B
 from .rocking import MOSAICITY_MIN_PEAKS, estimate_mosaicity
 from ..steps.integrate import STEP as integrate_step
@@ -1027,10 +1027,11 @@ class Indexer:
                     -((predicted - d["q"]).square().sum(-1)) / (2 * self.seed.rank_sigma**2)
                 ).sum(-1)
             softs.append(soft)
-        soft, valid = pad_frames(softs)
-        rmsd, _ = pad_frames([d["result"].rmsd for d in fr])
-        n_indexed, _ = pad_frames([d["result"].n_indexed for d in fr])
-        A_pad, _ = pad_frames([d["result"].A for d in fr])
+        n_cand = [int(d["result"].A.shape[0]) for d in fr]
+        soft, valid, at = pad_index(softs, n_cand)
+        rmsd = pad_index([d["result"].rmsd for d in fr], n_cand, at=at)[0]
+        n_indexed = pad_index([d["result"].n_indexed for d in fr], n_cand, at=at)[0]
+        A_pad = pad_index([d["result"].A for d in fr], n_cand, at=at)[0]
         ranked = rank_step(soft, rmsd, n_indexed, valid, RankParams(min_indexed))
 
         tc = self.target_cell
@@ -1060,7 +1061,6 @@ class Indexer:
             # every frame's candidates flattened once: a chunk's (frame, column)
             # candidates are then one gather of their runs of peaks
             csizes = [n for n in sizes for _ in range(R)]
-            n_cand = [int(d["result"].A.shape[0]) for d in fr]
             hkl_all = torch.cat([d["result"].hkl.reshape(-1, 3) for d in fr])
             sel_all = torch.cat([d["result"].indexed.reshape(-1) for d in fr])
             q_all = torch.cat([d["q"] for d in fr])
@@ -1080,6 +1080,7 @@ class Indexer:
             )
             frame_of = crystal // R
             q_rows = torch.tensor(q_off, device=device)[frame_of] + peak
+            cand_rows = torch.tensor(cand_off, device=device)[frame_of] + peak
             wl_c = torch.tensor([w for w in wavelengths for _ in range(R)], dtype=torch.float64).to(device, non_blocking=True)
         for start in range(0, K, R):
             index, real = take_step(ranked.order, ranked.n_eligible, TakeParams(start, R))
@@ -1087,7 +1088,7 @@ class Indexer:
             refined = None
             if self.refine.cell:
                 k_sel = torch.minimum(index, k_max[:, None]).reshape(-1)[crystal]
-                rows = torch.tensor(cand_off, device=device)[frame_of] + k_sel * sizes_t[frame_of] + peak
+                rows = cand_rows + k_sel * sizes_t[frame_of]
                 refined = refine_cells_step(
                     A_c,
                     Ragged.from_sizes(q_all[q_rows], csizes),
@@ -1119,42 +1120,47 @@ class Indexer:
             if bool((resolved | (ranked.n_eligible <= start + R)).all()):  # the chunk's sync
                 break
 
-        picks = torch.stack([pick_chunk, pick_col]).tolist()  # sync
-        rows = []
-        for f in range(F):
-            j, c = picks[0][f], picks[1][f]
-            if j < 0:
-                continue
-            index, refined, keep, checked, n_refined = chunks[j]
-            k, cand, rr = f * R + c, index[f, c], fr[f]["result"]
-            # the kept refinement's values, else the Adam candidate's; the original
-            # candidates' checks follow the refined ones (offset F R) when refined
+        # every frame's pick from its chunk, as one (F, 12) table and one sync: the
+        # kept refinement's values, else the Adam candidate's; the original
+        # candidates' checks follow the refined ones (offset F R) when refined
+        f_ids = torch.arange(F, device=device)
+        table = torch.zeros((F, 12), dtype=torch.float64, device=device)
+        for j, (index, refined, keep, checked, n_refined) in enumerate(chunks):
+            k = f_ids * R + pick_col
+            cand = index[f_ids, pick_col]
             off = F * R if refined is not None else 0
-            kept = keep[f, c]
-            n, rm, cell = rr.n_indexed[cand], rr.rmsd[cand], checked.cell[off + k]
+            kept = keep[f_ids, pick_col]
+            n, rm, cell = n_indexed[f_ids, cand], rmsd[f_ids, cand], checked.cell[off + k]
             if refined is not None:
                 n = torch.where(kept, n_refined[k], n)
                 rm = torch.where(kept, refined.rmsd[k].to(rm.dtype), rm)
-                cell = torch.where(kept, checked.cell[k], cell)
-            host = torch.cat(
-                [torch.stack([kept.to(torch.float64), n.to(torch.float64), rm.to(torch.float64)]),
+                cell = torch.where(kept[:, None], checked.cell[k], cell)
+            part = torch.cat(
+                [torch.stack([kept.to(torch.float64), n.to(torch.float64), rm.to(torch.float64)], 1),
                  cell.to(torch.float64),
-                 cand.to(torch.float64).view(1)]
+                 cand.to(torch.float64)[:, None]], 1
             )
-            rows.append((f, j, c, k, off, host))
-        if not rows:
-            return out
-        values = torch.stack([r[-1] for r in rows]).tolist()  # sync
+            table[:, 2:] = torch.where((pick_chunk == j)[:, None], part, table[:, 2:])
+        table[:, 0] = pick_chunk.to(torch.float64)
+        table[:, 1] = pick_col.to(torch.float64)
+        values = table.tolist()  # sync
         adu = self._adu_per_photon()
-        for (f, j, c, k, off, _), (kept, n, rm, a, b, cc, al, be, ga, cand) in zip(rows, values):
+        runs: dict = {}  # each chunk's refined runs, split once
+        for f, (j, c, kept, n, rm, a, b, cc, al, be, ga, cand) in enumerate(values):
+            if j < 0:
+                continue
+            j, c, cand = int(j), int(c), int(cand)
             index, refined, keep, checked, n_refined = chunks[j]
+            k = f * R + c
+            off = F * R if refined is not None else 0
             d = fr[f]
             rr = d["result"]
-            cand = int(cand)
             if kept:
+                if j not in runs:
+                    runs[j] = (refined.hkl.runs(), refined.indexed.runs())
                 A = refined.A[k].to(dtype)
-                hkl = refined.hkl.runs()[k].to(torch.long)
-                indexed = refined.indexed.runs()[k]
+                hkl = runs[j][0][k].to(torch.long)
+                indexed = runs[j][1][k]
                 B, U = checked.B[k], checked.U[k]
             else:
                 A = rr.A[cand]
