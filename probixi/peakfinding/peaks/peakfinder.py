@@ -668,10 +668,10 @@ class PeakFinder:
         labels, n_blobs, fg = label_connected_components(torch.stack(binaries), return_foreground=True)
         counts = [0] * B
         if n_blobs:
-            last = torch.zeros(B, dtype=torch.long, device=device)
-            last.scatter_reduce_(0, fg // (H * W), labels.view(-1)[fg], reduce="amax")
-            ends = torch.cummax(last, 0).values
-            counts = torch.diff(ends, prepend=ends.new_zeros(1)).tolist()
+            # each blob's frame (every pixel of a blob writes the same one), counted
+            frame_of = torch.zeros(n_blobs + 1, dtype=torch.long, device=device)
+            frame_of[labels.view(-1)[fg]] = fg // (H * W)
+            counts = torch.bincount(frame_of[1:], minlength=B).tolist()
         pred = None
 
         def map_of(scores, key):
