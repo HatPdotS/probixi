@@ -1820,7 +1820,8 @@ class Indexer:
         ).cpu().numpy()
         per_crys = torch.stack([eta, n_bright, enrichment, enrich_p]).cpu().numpy()
         peak_host = peak_res.double().cpu()
-        indexed_host = [r.indexed_mask.cpu() for r in results]
+        isizes = [int(r.indexed_mask.shape[0]) for r in results]
+        indexed_host = torch.cat([r.indexed_mask.to(dev) for r in results]).cpu().split(isizes)  # one copy
         kept_idx = torch.where(stored)[0]  # sync: the stored reflections, compacted
         kept = dict(
             hkl=hkl[kept_idx], positions=positions[kept_idx], intensities=ig.intensity[kept_idx],
