@@ -1056,32 +1056,46 @@ class Indexer:
         pick_chunk = torch.full((F,), -1, dtype=torch.long, device=device)
         pick_col = torch.zeros(F, dtype=torch.long, device=device)
         chunks = []
+        if self.refine.cell:
+            # every frame's candidates flattened once: a chunk's (frame, column)
+            # candidates are then one gather of their runs of peaks
+            csizes = [n for n in sizes for _ in range(R)]
+            n_cand = [int(d["result"].A.shape[0]) for d in fr]
+            hkl_all = torch.cat([d["result"].hkl.reshape(-1, 3) for d in fr])
+            sel_all = torch.cat([d["result"].indexed.reshape(-1) for d in fr])
+            q_all = torch.cat([d["q"] for d in fr])
+            cand_off, q_off, at_c, at_q = [], [], 0, 0
+            for k_f, n_f in zip(n_cand, sizes):
+                cand_off.append(at_c)
+                q_off.append(at_q)
+                at_c += k_f * n_f
+                at_q += n_f
+            sizes_t = torch.tensor(sizes, device=device)
+            k_max = torch.tensor(n_cand, device=device) - 1
+            crystal = torch.repeat_interleave(
+                torch.arange(F * R, device=device), sizes_t.repeat_interleave(R), output_size=sum(csizes)
+            )
+            peak = torch.arange(len(crystal), device=device) - torch.repeat_interleave(
+                (sizes_t.repeat_interleave(R).cumsum(0) - sizes_t.repeat_interleave(R)), sizes_t.repeat_interleave(R)
+            )
+            frame_of = crystal // R
+            q_rows = torch.tensor(q_off, device=device)[frame_of] + peak
+            wl_c = torch.tensor([w for w in wavelengths for _ in range(R)], dtype=torch.float64).to(device, non_blocking=True)
         for start in range(0, K, R):
             index, real = take_step(ranked.order, ranked.n_eligible, TakeParams(start, R))
             A_c = A_pad[frame_ids, index].reshape(F * R, 3, 3)
             refined = None
             if self.refine.cell:
-                hkls, sels, qs = [], [], []
-                for f, d in enumerate(fr):
-                    rr = d["result"]
-                    k_f = index[f].clamp_max(rr.A.shape[0] - 1)
-                    hkls.append(rr.hkl[k_f].reshape(-1, 3))
-                    sels.append(rr.indexed[k_f].reshape(-1))
-                    qs.append(d["q"].expand(R, -1, -1).reshape(-1, 3))
-                csizes = [n for n in sizes for _ in range(R)]
+                k_sel = torch.minimum(index, k_max[:, None]).reshape(-1)[crystal]
+                rows = torch.tensor(cand_off, device=device)[frame_of] + k_sel * sizes_t[frame_of] + peak
                 refined = refine_cells_step(
                     A_c,
-                    Ragged.from_sizes(torch.cat(qs), csizes),
-                    Ragged.from_sizes(torch.cat(hkls), csizes),
-                    Ragged.from_sizes(torch.cat(sels), csizes),
-                    torch.tensor([w for w in wavelengths for _ in range(R)], dtype=torch.float64).to(
-                        device, non_blocking=True
-                    ),
+                    Ragged.from_sizes(q_all[q_rows], csizes),
+                    Ragged.from_sizes(hkl_all[rows], csizes),
+                    Ragged.from_sizes(sel_all[rows], csizes),
+                    wl_c,
                     cell_params,
                 )
-                crystal = torch.repeat_interleave(
-                    torch.arange(F * R), torch.tensor(csizes)
-                ).to(device, non_blocking=True)
                 n_refined = torch.zeros(F * R, dtype=torch.long, device=device).index_add_(
                     0, crystal, refined.indexed.values.to(torch.long)
                 )

@@ -9,6 +9,8 @@ import triton.language.extra.cuda.libdevice as lib
 # c = 3 k + j (9 used); the parameters x are the rotation's axis-angle and then
 # the template's free cell parameters, padded to 16.
 CHUNK = 16
+#: warps per crystal's program
+NUM_WARPS = 4
 
 
 @triton.jit
@@ -585,5 +587,6 @@ def run_batch(A, q, hkl, sel, sizes, wavelength, TP, m, rounds, iters, q_toleran
         ROUNDS=rounds,
         ITERS=iters,
         CHUNK=CHUNK,
+        num_warps=NUM_WARPS,
     )
     return AO.view(n_c, 3, 3), hk, sl, OUT
