@@ -954,3 +954,32 @@ def test_flushes_behind_the_stream_write_the_same_tables(
     inline = write(tmp_path / "inline.duckdb", False)
     assert behind == inline
     assert len(behind["frames"]) == 12 and len(behind["crystals"]) == 6
+
+
+def test_grouped_device_copies_give_the_per_column_arrays(cell, monkeypatch):
+    # _reflections and _peaks read every column of a crystal in one or two
+    # device copies; the arrays are the ones the per-column path builds
+    import probixi.io.db as db
+
+    r = _make_index_result(cell)
+    g = torch.Generator().manual_seed(1)
+    n = 6
+    r.predicted_hkl = torch.randint(-9, 9, (n, 3), generator=g)
+    r.predicted_positions = torch.rand(n, 2, generator=g) * 100
+    for name in ("intensities", "sigmas", "peak", "background", "bg_model", "bg_model_var"):
+        setattr(r, "predicted_" + name, torch.randn(n, generator=g))
+    r.predicted_sigmas[2] = float("nan")  # dropped from the block
+    for name in ("n_pixels", "n_pixels_total", "n_masked", "n_overlap"):
+        setattr(r, "predicted_" + name, torch.randint(0, 40, (n,), generator=g))
+    r.peak_background_sum = torch.rand(4, generator=g)
+    r.peak_n_pixels = torch.full((4,), 9.0)
+    r.peak_n_masked = torch.zeros(4)
+    grouped = DuckDBOffloader._reflections(None, r), DuckDBOffloader._peaks(None, r)
+    assert db._reflection_host(r) is not None
+    monkeypatch.setattr(db, "_reflection_host", lambda result: None)
+    monkeypatch.setattr(db, "_host_rows", lambda cols: None)
+    single = DuckDBOffloader._reflections(None, r), DuckDBOffloader._peaks(None, r)
+    for a, b in zip([*grouped[0], grouped[1]], [*single[0], single[1]]):
+        assert a.dtype == b.dtype and a.shape == b.shape
+        np.testing.assert_array_equal(a, b)
+    assert grouped[0][0].shape[1] == n - 1

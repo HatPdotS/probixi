@@ -704,6 +704,12 @@ class DuckDBOffloader(_StreamWriter):
 
     def _peaks(self, result: "IndexResult") -> np.ndarray:
         n = len(result.intensities)
+        cols = (result.peak_background_sum, result.peak_n_pixels, result.peak_n_masked)
+        grouped = _host_rows(
+            [result.positions.reshape(-1, 2)[:, 0], result.positions.reshape(-1, 2)[:, 1], result.intensities, *cols]
+        )
+        if grouped is not None:  # one copy from the device
+            return grouped
         return np.array(
             [
                 *_to_array(result.positions).reshape(-1, 2).T,
@@ -716,7 +722,10 @@ class DuckDBOffloader(_StreamWriter):
 
     def _reflections(self, result: "IndexResult") -> tuple:
         # pos (2, N), hkl (3, N), I/sigma/peak/bg (4, N), extras (6, N); NaN unrecorded
-        if result.predicted_hkl is not None:
+        grouped = _reflection_host(result) if result.predicted_hkl is not None else None
+        if grouped is not None:  # two copies from the device
+            pos, hkl, vals, extras = grouped
+        elif result.predicted_hkl is not None:
             assert (
                 result.predicted_positions is not None
                 and result.predicted_intensities is not None
@@ -807,8 +816,9 @@ class DuckDBOffloader(_StreamWriter):
         lattice_index: int,
         num_reflections: int,
     ) -> tuple:
-        recovered = B_to_cell(result.A)
-        A = result.A.detach().cpu().tolist()
+        A_host = result.A.detach().cpu()
+        recovered = B_to_cell(A_host)
+        A = A_host.tolist()
         # columns of A are the reciprocal basis vectors a*/b*/c* (A^-1 -> nm^-1)
         astar = [A[r][0] * A_INV_TO_NM_INV for r in range(3)]
         bstar = [A[r][1] * A_INV_TO_NM_INV for r in range(3)]
@@ -1016,6 +1026,44 @@ def _to_array(t, n: int = 0, dtype=np.float64) -> np.ndarray:
     if t is None:
         return np.zeros(n, dtype=dtype)
     return t.detach().cpu().numpy().astype(dtype)
+
+
+def _host_rows(cols) -> Optional[np.ndarray]:
+    """``cols`` (each (N,), one dtype and device) as one (len(cols), N) float64
+    array from one device copy; None when they cannot be stacked."""
+    if any(c is None for c in cols):
+        return None
+    first = cols[0]
+    if any(c.dtype != first.dtype or c.device != first.device or c.shape != first.shape for c in cols):
+        return None
+    return torch.stack([c.detach() for c in cols]).cpu().numpy().astype(np.float64)
+
+
+def _reflection_host(result) -> Optional[tuple]:
+    # _reflections' arrays from two device copies (the float32 and the integer
+    # columns), when every column is there with the dtypes integration gives
+    pos = result.predicted_positions
+    floats = None
+    if pos is not None and pos.ndim == 2 and pos.shape[1] == 2:
+        floats = _host_rows([
+            pos[:, 0], pos[:, 1],
+            result.predicted_intensities, result.predicted_sigmas,
+            result.predicted_peak, result.predicted_background,
+            result.predicted_bg_model, result.predicted_bg_model_var,
+        ])
+    hkl = result.predicted_hkl
+    if floats is None or hkl.ndim != 2 or hkl.shape[1] != 3:
+        return None
+    ints = _host_rows([
+        hkl[:, 0], hkl[:, 1], hkl[:, 2],
+        result.predicted_n_pixels, result.predicted_n_pixels_total,
+        result.predicted_n_masked, getattr(result, "predicted_n_overlap", None),
+    ])
+    if ints is None:
+        return None
+    # extras: n_pixels, bg_model, bg_model_var, then the flags n_total, n_masked, n_overlap
+    extras = np.vstack([ints[3:4], floats[6:8], ints[4:7]])
+    return floats[0:2], ints[0:3].astype(np.int64), floats[2:6], extras
 
 
 def _reflection_extras(result) -> tuple:
