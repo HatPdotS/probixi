@@ -18,6 +18,7 @@ STEPS = {
     "rank": "probixi.steps.rank",
     "take": "probixi.steps.take",
     "first_pass": "probixi.steps.first_pass",
+    "label_components": "probixi.steps.label_components",
     "filter_blobs": "probixi.steps.filter_blobs",
     "smooth_logits": "probixi.steps.smooth_logits",
     "mask_constants": "probixi.steps.mask_constants",

@@ -12,6 +12,7 @@ from torch import Tensor
 from ...kernels import select, tensor_key
 from ...steps.local_mean_var import STEP as local_mean_var, Params as LocalParams
 from ...steps.matched_filter import STEP as MATCHED_FILTER
+from ...steps.label_components import STEP as label_components_step
 from ...steps.matched_filter import Params as MatchedFilterParams
 from ..noise.model import NoiseModel
 from .blobs import (
@@ -19,7 +20,6 @@ from .blobs import (
     compute_blob_stats,
     empty_stats,
     filter_blobs,
-    label_connected_components,
     mask_touch_counts,
     mask_touch_counts_at,
     select_blobs,
@@ -665,7 +665,7 @@ class PeakFinder:
         dtype = items[0][1]["excess"].dtype
         H, W = binaries[0].shape
         B = len(items)
-        labels, n_blobs, fg = label_connected_components(torch.stack(binaries), return_foreground=True)
+        labels, n_blobs, fg = label_components_step(torch.stack(binaries))
         counts = [0] * B
         if n_blobs:
             # each blob's frame (every pixel of a blob writes the same one), counted
@@ -779,7 +779,7 @@ class PeakFinder:
     def _extract_torch(self, binary, scores, frame_index, mask) -> PeakResult:
         device = mask.device
         dtype = scores["excess"].dtype
-        labels, n_blobs, foreground = label_connected_components(binary, return_foreground=True)
+        labels, n_blobs, foreground = label_components_step(binary)
         # beyond max_peaks components the background model has failed: emit none
         if n_blobs == 0 or (self.max_peaks > 0 and n_blobs > self.max_peaks):
             return PeakResult(
