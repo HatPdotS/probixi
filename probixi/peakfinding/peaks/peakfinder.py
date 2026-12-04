@@ -14,6 +14,8 @@ from ...steps.local_mean_var import STEP as local_mean_var, Params as LocalParam
 from ...steps.matched_filter import STEP as MATCHED_FILTER
 from ...steps.label_components import STEP as label_components_step
 from ...steps.matched_filter import Params as MatchedFilterParams
+from ...steps.score_frames import STEP as SCORE_FRAMES
+from ...steps.score_frames import Params as ScoreParams
 from ..noise.model import NoiseModel
 from .blobs import (
     BlobStats,
@@ -340,6 +342,7 @@ class PeakFinder:
         self._den_key: Optional[int] = None
         self._smooth_den: Optional[Tensor] = None
         self._mf_bank_den: Optional[list[Tensor]] = None
+        self._mf_den: Optional[Tensor] = None
         self._annulus_count: Optional[Tensor] = None
 
     def background_annulus_pixels(self) -> float:
@@ -373,6 +376,7 @@ class PeakFinder:
             self._smooth_den = c.smooth_den
             if self.matched_filter:
                 self._mf_bank_den = list(c.mf_den.unbind(0))
+                self._mf_den = c.mf_den
             # the fused scorer reads the annulus count whether or not the
             # torch path's local background is on
             self._annulus_count = c.count
@@ -439,6 +443,9 @@ class PeakFinder:
             ``(H, W)`` maps ``excess``, ``z``, ``log_bf``, ``posterior``,
             ``mean_eff``, ``var_eff``, and ``mf_max`` with the matched filter.
         """
+        for ref, maps in getattr(self, "_score_cache", ()):
+            if ref() is frame:  # scored with its stack (prepare)
+                return dict(maps)
         supported = (
             frame.is_cuda
             and frame.dtype == torch.float32
@@ -503,17 +510,64 @@ class PeakFinder:
 
     @torch.no_grad()
     def prepare(self, frames: Tensor, views, means: Tensor, variances: Tensor) -> None:
-        """Matched-filter responses of a ``(B, H, W)`` stack at once, under a
-        per-frame noise model's ``means`` and ``variances``; :meth:`score` takes
-        each of ``views`` (the stack's frames, as they will be scored) from here.
-        One filter pass over a stack costs a quarter of one per frame."""
-        if not self.matched_filter:
-            return
+        """Score a ``(B, H, W)`` stack at once under a per-frame noise model's
+        ``means`` and ``variances`` (before the calibrated scale); :meth:`score`
+        then takes each of ``views`` (the stack's frames, as they will be scored)
+        from here.
+
+        Where the model's prediction is the frame model itself (the pixel view
+        alone, as the per-frame calibration sets it), every map comes from the
+        step score_frames: the score of :meth:`score` and the matched-filter bank,
+        in a few passes over the stack. Otherwise only the bank's responses are
+        precomputed, and :meth:`score` forms the rest per frame."""
         pred = self._pred()
         mask = pred["mask"]
-        z = (frames - means.view_as(frames)) / variances.view_as(frames).clamp_min(
-            1e-12
-        ).sqrt()
+        shape = frames.shape
+        mean, var = means.view(shape), variances.view(shape)
+        calibrated = self.combination == "calibrated"
+        weights = (
+            (self.noise.calibrated_weights or {"pixel": 1.0})
+            if calibrated
+            else self.noise._preset_weights(self.combination)
+        )
+        vs2 = self.noise.var_scale**2 if calibrated else 1.0
+        self._score_cache = self._mf_cache = ()
+        if {k for k, w in weights.items() if w > 0} == {"pixel"}:
+            bank = tuple(self._mf_kernels) if self.matched_filter else ()
+            out = SCORE_FRAMES(
+                frames,
+                mean,
+                var,
+                mask,
+                self._kernel,
+                self._smooth_den,
+                bank,
+                self._mf_den if bank else None,
+                ScoreParams(
+                    vs2,
+                    self.kappa,
+                    self.log_prior_odds,
+                    tuple(self.noise.mf_scale(k) for k in bank),
+                ),
+            )
+            cache = []
+            for i, v in enumerate(views):
+                maps = {
+                    "excess": out.excess[i],
+                    "z": out.z[i],
+                    "log_bf": out.log_bf[i],
+                    "posterior": out.posterior[i],
+                    "mean_eff": mean[i],
+                    "var_eff": out.var_eff[i],
+                }
+                if bank:
+                    maps["mf_max"] = out.mf_max[i]
+                cache.append((weakref.ref(v), maps))
+            self._score_cache = cache
+            return
+        if not self.matched_filter:
+            return
+        z = (frames - mean) / (var * self.noise.var_scale**2).clamp_min(1e-12).sqrt()
         z = torch.where(mask, z, torch.zeros_like(z))
         dens = self._mf_bank_den or [
             matched_filter_denominator(mask, k) for k in self._mf_kernels

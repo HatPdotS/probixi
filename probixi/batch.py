@@ -269,8 +269,7 @@ class BatchProbixi(Probixi):
         if isinstance(self._noise, FrameRadialNoise) and self._noise.per_frame:
             means, variances = self._noise.prepare(frames, views)
             if self._finder is not None:
-                scale = self._noise.var_scale**2
-                self._finder.prepare(frames, views, means, variances * scale)
+                self._finder.prepare(frames, views, means, variances)
         return views
 
 
@@ -490,7 +489,7 @@ def save_calibration(probixi: BatchProbixi, path: str) -> None:
     if noise is not None:
         noise._cleaned = ()  # the masks of the frames cleaned at load
     if probixi._finder is not None:
-        probixi._finder._mf_cache = ()
+        probixi._finder._mf_cache = probixi._finder._score_cache = ()
     for scale in (getattr(probixi, "_scale_ref", None),):
         if scale is not None:
             scale._pending = None
