@@ -91,14 +91,16 @@ def label_connected_components(
 ):
     # labels (H, W) and the blob count; with return_foreground, also the
     # foreground pixels' flat indices in raster order (every labelled pixel)
-    if mask.ndim != 2:
-        raise ValueError("mask must be 2D")
+    # a stack (B, H, W) labels every frame at once: neighbours never cross frames,
+    # and blob ids run in raster order over the stack (frame-major)
+    if mask.ndim not in (2, 3):
+        raise ValueError("mask must be (H, W) or a stack (B, H, W)")
     if mask.dtype != torch.bool:
         mask = mask.to(torch.bool)
 
-    H, W = mask.shape
+    H, W = mask.shape[-2:]
     device = mask.device
-    out = torch.zeros(H, W, dtype=torch.long, device=device)
+    out = torch.zeros(mask.shape, dtype=torch.long, device=device)
 
     # Min-label propagation over the foreground adjacency graph, which is sparse
     flat = mask.reshape(-1)
@@ -107,7 +109,7 @@ def label_connected_components(
     if K == 0:
         return (out, 0, fg) if return_foreground else (out, 0)
 
-    rows = fg // W
+    rows = (fg // W) % H
     cols = fg % W
     # the eight neighbours of a pixel
     doff = torch.tensor([-1, -1, -1, 0, 0, 1, 1, 1], dtype=torch.long, device=device)
@@ -116,7 +118,7 @@ def label_connected_components(
     r2 = rows[:, None] + doff[None, :]
     c2 = cols[:, None] + coff[None, :]
     valid = (r2 >= 0) & (r2 < H) & (c2 >= 0) & (c2 < W)
-    nflat = (r2 * W + c2).clamp_(0, H * W - 1)
+    nflat = (fg[:, None] + doff[None, :] * W + coff[None, :]).clamp_(0, flat.numel() - 1)
     nbr_c = torch.searchsorted(fg, nflat).clamp_(max=K - 1)
     nbr_valid = valid & (fg[nbr_c] == nflat)
 
@@ -202,13 +204,17 @@ def mask_touch_counts_at(labels: Tensor, n_blobs: int, valid: Tensor, fg: Tensor
     """:func:`mask_touch_counts` from the foreground pixels ``fg`` (flat indices,
     every pixel a blob can hold): each tests its 3 x 3 neighbourhood in ``valid``
     directly, instead of a dilation of the whole mask and a scan of the labels."""
-    H, W = valid.shape
+    H, W = valid.shape[-2:]  # a stack (B, H, W) of masks, or one
     fg = fg.reshape(-1)
     d = torch.tensor([-1, 0, 1], device=fg.device)
-    rr = (fg // W)[:, None] + d.repeat_interleave(3)[None, :]  # the 3 x 3 neighbourhood, (K, 9)
+    rr = ((fg // W) % H)[:, None] + d.repeat_interleave(3)[None, :]  # the 3 x 3 neighbourhood, (K, 9)
     cc = (fg % W)[:, None] + d.repeat(3)[None, :]
     off = (rr < 0) | (rr >= H) | (cc < 0) | (cc >= W)
-    bad = (off | ~valid[rr.clamp(0, H - 1), cc.clamp(0, W - 1)]).any(1)
+    if valid.ndim == 3:  # each pixel tests its own frame's mask
+        b = (fg // (H * W))[:, None].expand_as(rr)
+        bad = (off | ~valid[b, rr.clamp(0, H - 1), cc.clamp(0, W - 1)]).any(1)
+    else:
+        bad = (off | ~valid[rr.clamp(0, H - 1), cc.clamp(0, W - 1)]).any(1)
     lbl = labels.reshape(-1)[fg].long()
     blob = (lbl > 0) & (lbl <= n_blobs)
     out = torch.zeros(n_blobs + 1, dtype=torch.long, device=labels.device)
@@ -233,7 +239,7 @@ def compute_blob_stats(
     if n_blobs == 0:
         return empty_stats(labels.device, excess.dtype)
 
-    H, W = labels.shape
+    H, W = labels.shape[-2:]  # a stack (B, H, W) of frames, or one frame
     device = labels.device
     dtype = excess.dtype
     n_total = n_blobs + 1
@@ -253,8 +259,9 @@ def compute_blob_stats(
     w = flat_excess.clamp_min(0)
 
     grid_rows_f, grid_cols_f = _coord_grids(H, W, device, dtype)
-    rows = grid_rows_f[fg]
-    cols = grid_cols_f[fg]
+    pix = fg % (H * W) if labels.ndim == 3 else fg  # the pixel within its frame
+    rows = grid_rows_f[pix]
+    cols = grid_cols_f[pix]
 
     # one scatter call per index set, over stacked sources
     lbl2 = lbl.unsqueeze(1)

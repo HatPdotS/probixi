@@ -1327,6 +1327,7 @@ class Probixi:
         start_index: int = 0,
         update_noise: bool = True,
         estimate_scale: bool = True,
+        extract_group: Optional[int] = None,
     ) -> PeakStream:
         """Open a lazy stream of per-frame peak results.
 
@@ -1342,6 +1343,11 @@ class Probixi:
         estimate_scale : bool, default True
             Estimate each frame's fluence scale for :meth:`index_stream`; False
             skips the regression, as peakfinding alone never reads it.
+        extract_group : int, optional
+            Frames whose blobs are extracted together (PeakFinder.peak_stream).
+            By default ``EXTRACT_GROUP`` when the noise model is fixed
+            (``update_noise=False``), else 1, so a consumer never sees the noise
+            model ahead of the frame it handles.
 
         Returns
         -------
@@ -1389,7 +1395,11 @@ class Probixi:
             first = next(gen)
         except StopIteration:
             return PeakStream(iter([]))
-        return self.finder.peak_stream(chain([first], gen), start_index=start_index)
+        if extract_group is None:
+            from .peakfinding.peaks.peakfinder import EXTRACT_GROUP
+
+            extract_group = 1 if update_noise else EXTRACT_GROUP
+        return self.finder.peak_stream(chain([first], gen), start_index=start_index, group=extract_group)
 
     def index_stream(
         self,

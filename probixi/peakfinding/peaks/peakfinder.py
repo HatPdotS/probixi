@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import weakref
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from functools import cached_property
 from typing import Callable, Iterable, Iterator, Literal, Optional
 
@@ -33,6 +33,9 @@ from .neighborhood import (
 )
 
 _BLOB_MAPS = ("excess", "z", "log_bf", "posterior", "var_eff", "mean_eff")
+
+# frames extracted together when the noise model is fixed (Probixi.peak_stream)
+EXTRACT_GROUP = 8
 
 
 @dataclass
@@ -557,6 +560,7 @@ class PeakFinder:
         self,
         frames: Iterable[Tensor],
         start_index: int = 0,
+        group: int = 1,
     ) -> PeakStream:
         """Return a lazy stream of one :class:`PeakResult` per frame.
 
@@ -569,6 +573,10 @@ class PeakFinder:
             ``(H, W)`` frames or ``(B, H, W)`` batches.
         start_index : int, default 0
             Frame index assigned to the first emitted result.
+        group : int, default 1
+            Frames scored before their blobs are extracted together: frames the
+            blob kernel cannot take go through the torch path in one pass. Each
+            frame is still scored when it is pulled, so only results arrive later.
 
         Returns
         -------
@@ -578,29 +586,151 @@ class PeakFinder:
 
         def _gen() -> Iterator[PeakResult]:
             offset = 0
+            pending = []  # (scores, frame index, mask) scored, not yet extracted
             for item in frames:
                 item, ok = self.noise.clean(item)
                 valid = self.noise.valid_mask
                 if item.ndim == 3:
                     scores_batch = self.score_batch(item)
                     for b in range(item.shape[0]):
-                        idx = start_index + offset
-                        yield self._extract(
+                        pending.append((
                             {k: v[b] for k, v in scores_batch.items()},
-                            frame_index=idx,
-                            mask=valid if ok is None else valid & ok[b],
-                        )
+                            start_index + offset,
+                            valid if ok is None else valid & ok[b],
+                        ))
                         offset += 1
                 else:
-                    idx = start_index + offset
-                    yield self._extract(
-                        self.score(item),
-                        frame_index=idx,
-                        mask=valid if ok is None else valid & ok,
-                    )
+                    pending.append((self.score(item), start_index + offset, valid if ok is None else valid & ok))
                     offset += 1
+                if len(pending) >= group:
+                    yield from self._extract_many(pending)
+                    pending = []
+            if pending:
+                yield from self._extract_many(pending)
 
         return PeakStream(_gen())
+
+    def _extract_many(self, items: list) -> list[PeakResult]:
+        # each frame's blobs, as _extract finds them: the kernel takes the frames it
+        # can, one by one; the others go through the torch path together
+        if len(items) == 1:
+            return [self._extract(*items[0])]
+        out: list = [None] * len(items)
+        rest, torch_items = [], []
+        for j, (scores, frame_index, mask) in enumerate(items):
+            binary = self._binary(scores, mask)
+            result = self._extract_kernel(binary, scores, frame_index, mask)
+            if result is None:
+                rest.append(j)
+                torch_items.append((binary, scores, frame_index, mask))
+            else:
+                out[j] = result
+        resp = {self.matched_filter and "mf_max" in scores for _, scores, _, _ in torch_items}
+        if len(rest) > 1 and len(resp) == 1:
+            results = self._extract_torch_many(torch_items)
+        else:
+            results = [self._extract_torch(*item) for item in torch_items]
+        for j, result in zip(rest, results):
+            out[j] = result
+        return out
+
+    def _binary(self, scores: dict[str, Tensor], mask: Tensor) -> Tensor:
+        if self.matched_filter and "mf_max" in scores:
+            # T is the maximum over unit-variance responses T_s of the template bank
+            return (scores["mf_max"] > self.mf_threshold) & mask
+        thr = (
+            self.candidate_threshold
+            if self.candidate_threshold is not None
+            else self.posterior_threshold
+        )
+        return (scores["posterior"] > thr) & mask
+
+    def _keep(self, stats: BlobStats, footprint: bool) -> Tensor:
+        # with the matched filter, the size cap follows each blob's brightness
+        return filter_blobs(
+            stats,
+            size_min=self.size_min,
+            size_max=self.size_max,
+            eccentricity_max=self.eccentricity_max,
+            peakedness_min=self.peakedness_min,
+            footprint_scale=max(self.mf_scales) if footprint else None,
+            threshold=self.mf_threshold if footprint else None,
+        )
+
+    def _extract_torch_many(self, items: list) -> list[PeakResult]:
+        # the torch path over a stack of frames: blob ids run frame-major, so each
+        # frame's blobs are one contiguous range of the stack's
+        binaries = [b for b, _, _, _ in items]
+        device = binaries[0].device
+        dtype = items[0][1]["excess"].dtype
+        H, W = binaries[0].shape
+        B = len(items)
+        labels, n_blobs, fg = label_connected_components(torch.stack(binaries), return_foreground=True)
+        counts = [0] * B
+        if n_blobs:
+            last = torch.zeros(B, dtype=torch.long, device=device)
+            last.scatter_reduce_(0, fg // (H * W), labels.view(-1)[fg], reduce="amax")
+            ends = torch.cummax(last, 0).values
+            counts = torch.diff(ends, prepend=ends.new_zeros(1)).tolist()
+        pred = None
+
+        def map_of(scores, key):
+            nonlocal pred
+            if key in scores:
+                return scores[key]
+            pred = pred or self._pred()
+            return pred["var" if key == "var_eff" else "mean"]
+
+        var_eff = [map_of(s, "var_eff") for _, s, _, _ in items]
+        mean_eff = [map_of(s, "mean_eff") for _, s, _, _ in items]
+        footprint = self.matched_filter and "mf_max" in items[0][1]
+        if n_blobs:
+            stack = lambda key: torch.stack([s[key] for _, s, _, _ in items])
+            stats = compute_blob_stats(
+                labels,
+                n_blobs,
+                excess=stack("excess"),
+                z=stack("z"),
+                log_bf=stack("log_bf"),
+                posterior=stack("posterior"),
+                var=torch.stack(var_eff),
+                mean=torch.stack(mean_eff),
+                response=stack("mf_max") if footprint else None,
+                foreground=fg,
+            )
+            stats.n_masked = mask_touch_counts_at(labels, n_blobs, torch.stack([m for _, _, _, m in items]), fg)
+            keep = self._keep(stats, footprint)
+        out, off = [], 0
+        for b, (_, scores, frame_index, mask) in enumerate(items):
+            n = counts[b]
+            frame_labels = labels[b] if off == 0 else torch.where(labels[b] > 0, labels[b] - off, 0)
+            # beyond max_peaks components the background model has failed: emit none
+            if n == 0 or (self.max_peaks > 0 and n > self.max_peaks):
+                out.append(PeakResult(
+                    frame_index=frame_index,
+                    scores=scores,
+                    labels=frame_labels,
+                    stats=empty_stats(device, dtype),
+                    keep=torch.zeros(0, dtype=torch.bool, device=device),
+                ))
+            else:
+                part = slice(off, off + n)
+                frame_stats = BlobStats(
+                    **{f.name: (v[part] if (v := getattr(stats, f.name)) is not None else None) for f in fields(stats)}
+                )
+                frame_stats.label_id = frame_stats.label_id - off
+                out.append(PeakResult(
+                    frame_index=frame_index,
+                    scores=scores,
+                    labels=frame_labels,
+                    stats=frame_stats,
+                    keep=keep[part],
+                    var=var_eff[b],
+                    valid_mask=mask,
+                    mean=mean_eff[b],
+                ))
+            off += n
+        return out
 
     def _extract(
         self,
@@ -608,18 +738,14 @@ class PeakFinder:
         frame_index: Optional[int],
         mask: Tensor,
     ) -> PeakResult:
-        device = mask.device
-        dtype = scores["excess"].dtype
-        if self.matched_filter and "mf_max" in scores:
-            # T is the maximum over unit-variance responses T_s of the template bank
-            binary = (scores["mf_max"] > self.mf_threshold) & mask
-        else:
-            thr = (
-                self.candidate_threshold
-                if self.candidate_threshold is not None
-                else self.posterior_threshold
-            )
-            binary = (scores["posterior"] > thr) & mask
+        binary = self._binary(scores, mask)
+        result = self._extract_kernel(binary, scores, frame_index, mask)
+        if result is not None:
+            return result
+        return self._extract_torch(binary, scores, frame_index, mask)
+
+    def _extract_kernel(self, binary, scores, frame_index, mask) -> Optional[PeakResult]:
+        # the blob kernel's result, or None where the torch path must take the frame
         maps = [scores.get(k) for k in _BLOB_MAPS]
         if self.matched_filter:
             maps.append(scores.get("mf_max"))
@@ -648,6 +774,11 @@ class PeakFinder:
                 result.stats.n_masked = touch
                 result.kept_stats.n_masked = touch[result.keep]
                 return result
+        return None
+
+    def _extract_torch(self, binary, scores, frame_index, mask) -> PeakResult:
+        device = mask.device
+        dtype = scores["excess"].dtype
         labels, n_blobs, foreground = label_connected_components(binary, return_foreground=True)
         # beyond max_peaks components the background model has failed: emit none
         if n_blobs == 0 or (self.max_peaks > 0 and n_blobs > self.max_peaks):
@@ -673,17 +804,7 @@ class PeakFinder:
             foreground=foreground,
         )
         stats.n_masked = mask_touch_counts_at(labels, n_blobs, mask, foreground)
-        # with the matched filter, the size cap follows each blob's brightness
-        footprint = self.matched_filter and "mf_max" in scores
-        keep = filter_blobs(
-            stats,
-            size_min=self.size_min,
-            size_max=self.size_max,
-            eccentricity_max=self.eccentricity_max,
-            peakedness_min=self.peakedness_min,
-            footprint_scale=max(self.mf_scales) if footprint else None,
-            threshold=self.mf_threshold if footprint else None,
-        )
+        keep = self._keep(stats, self.matched_filter and "mf_max" in scores)
         return PeakResult(
             frame_index=frame_index,
             scores=scores,

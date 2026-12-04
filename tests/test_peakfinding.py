@@ -594,3 +594,47 @@ def test_mask_touch_counts_flags_pixels_next_to_the_mask_or_edge():
     valid = torch.ones(6, 6, dtype=torch.bool)
     valid[4, 1] = False
     assert mask_touch_counts(labels, 3, valid).tolist() == [2, 0, 1]
+
+
+def test_stack_labelling_matches_each_frame_with_ids_running_frame_major():
+    g = torch.Generator().manual_seed(2)
+    frames = [torch.rand(40, 50, generator=g) < 0.25 for _ in range(3)]
+    frames[1][:] = False  # a frame without blobs
+    labels, n, fg = label_connected_components(torch.stack(frames), return_foreground=True)
+    off = 0
+    for b, frame in enumerate(frames):
+        one, n1 = label_connected_components(frame)
+        assert torch.equal(torch.where(labels[b] > 0, labels[b] - off, 0), one)
+        off += n1
+    assert n == off and torch.equal(fg, torch.stack(frames).reshape(-1).nonzero(as_tuple=True)[0])
+
+
+@pytest.mark.parametrize("matched_filter", [False, True])
+def test_grouped_extraction_gives_each_frame_its_own_result(matched_filter):
+    # frames extracted together (the torch path over a stack) give exactly the
+    # per-frame results, including frames without blobs and beyond max_peaks
+    _, finder = _calibrated(matched_filter=matched_filter, max_peaks=10)
+    rng = np.random.default_rng(1)
+    frames = []
+    for k, n in enumerate([0, 3, 12, 60, 5, 0, 8]):
+        spots = rng.uniform(8, 150, (n, 2))
+        frame = (
+            sim.render_frame(SHAPE, spots, list(rng.uniform(800, 8000, n)), background=BG, noise_sigma=NS, seed=10 + k)
+            if n
+            else sim.simulate_noise_frames(SHAPE, 1, background=BG, noise_sigma=NS, seed=40 + k)[0]
+        )
+        frames.append(torch.from_numpy(np.asarray(frame)).float())
+    one = list(finder.peak_stream(frames))
+    grouped = list(finder.peak_stream(frames, group=4))
+    assert [r.frame_index for r in grouped] == list(range(len(frames)))
+    assert sum(len(r.stats) for r in one) > 0 and any(len(r.stats) == 0 for r in one)
+    for a, b in zip(one, grouped):
+        assert torch.equal(a.labels, b.labels) and torch.equal(a.keep, b.keep)
+        for f in BlobStats.__dataclass_fields__:
+            u, v = getattr(a.stats, f), getattr(b.stats, f)
+            assert (u is None) == (v is None), f
+            if u is not None:
+                torch.testing.assert_close(v, u, rtol=1e-6, atol=1e-6, equal_nan=True, msg=f)
+        for attr in ("var", "valid_mask", "mean"):
+            u, v = getattr(a, attr), getattr(b, attr)
+            assert (u is None) == (v is None) and (u is None or torch.equal(u, v)), attr
