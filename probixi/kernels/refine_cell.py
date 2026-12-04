@@ -8,9 +8,11 @@ import triton.language.extra.cuda.libdevice as lib
 # hkl reassignment between rounds in float64. A 3x3 matrix is held as a 16-vector
 # c = 3 k + j (9 used); the parameters x are the rotation's axis-angle and then
 # the template's free cell parameters, padded to 16.
-CHUNK = 16
-#: warps per crystal's program
-NUM_WARPS = 4
+# peaks per chunk and warps per crystal's program: 32 and 1 were fastest on the
+# recorded bR and PAL calls (GH200; 2.7x over 16 and 4 on PAL), the 32 x 16
+# float64 normal-equation block of a chunk fitting one warp's registers
+CHUNK = 32
+NUM_WARPS = 1
 
 
 @triton.jit
