@@ -421,6 +421,10 @@ class DuckDBOffloader(_StreamWriter):
         self._recip_scale: dict[str, float] = {}  # lambda0 / frame lambda, by frame id
         self._inserter: Optional[ThreadPoolExecutor] = None
         self._inserting: Optional[Future] = None
+        # frames are converted to host rows on a thread of their own, in order, so
+        # the caller's thread never waits on a device-to-host copy (write)
+        self._converter: Optional[ThreadPoolExecutor] = None
+        self._converting: list[Future] = []
 
     def __enter__(self) -> "DuckDBOffloader":
         # Rank 0 alone warns when the installed TorchSX cannot read this schema
@@ -435,12 +439,24 @@ class DuckDBOffloader(_StreamWriter):
         self._write_metadata_tables()
         self._conn.execute("COMMIT")
         self._inserter = ThreadPoolExecutor(max_workers=1)
+        self._converter = ThreadPoolExecutor(max_workers=1)
         return self
+
+    def _finish_converting(self, keep: int = 0) -> None:
+        # wait until at most `keep` frames are still being converted; raise their errors
+        while len(self._converting) > keep:
+            self._converting.pop(0).result()
 
     def __exit__(self, *exc) -> None:
         if self._conn is None:
             return
         try:
+            try:
+                self._finish_converting()
+            finally:
+                if self._converter is not None:
+                    self._converter.shutdown()
+                    self._converter = None
             self._drain()
             self._emit_unindexed()
             self._flush()
@@ -511,6 +527,17 @@ class DuckDBOffloader(_StreamWriter):
         """
         if self._conn is None:
             raise RuntimeError("DuckDBOffloader must be used as a context manager")
+        if self._converter is None:
+            self._write_now(result)
+            return
+        # done futures re-raise here; a bounded queue keeps few results in flight
+        while self._converting and self._converting[0].done():
+            self._converting.pop(0).result()
+        self._finish_converting(keep=_CONVERT_QUEUE)
+        self._converting.append(self._converter.submit(self._write_now, result))
+
+    def _write_now(self, result) -> None:
+        # one frame and its lattices into the row buffers (on the converter thread)
         crystals = getattr(result, "crystals", [result])
         self._serial += 1
         filename, event = self._locate(result.frame_index)
@@ -561,6 +588,7 @@ class DuckDBOffloader(_StreamWriter):
         """
         if self._conn is None:
             raise RuntimeError("DuckDBOffloader must be used as a context manager")
+        self._finish_converting()  # the same buffers: no frame may be converting
         self._serial += 1
         filename, event = self._locate(result.frame_index)
         fid = frame_id(filename, event)
@@ -1010,6 +1038,10 @@ class DuckDBOffloader(_StreamWriter):
                     ],
                 )
             start = stop + 1
+
+
+#: frames converted ahead at most, each holding its device tensors until done
+_CONVERT_QUEUE = 16
 
 
 def _to_array(t, n: int = 0, dtype=np.float64) -> np.ndarray:
