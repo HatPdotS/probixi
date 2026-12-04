@@ -671,7 +671,7 @@ class PeakFinder:
             mean=mean_eff,
             response=scores.get("mf_max") if self.matched_filter else None,
         )
-        stats.n_masked = mask_touch_counts(labels, n_blobs, mask)
+        stats.n_masked = mask_touch_counts_at(labels, n_blobs, mask, binary.reshape(-1).nonzero().reshape(-1))
         # with the matched filter, the size cap follows each blob's brightness
         footprint = self.matched_filter and "mf_max" in scores
         keep = filter_blobs(

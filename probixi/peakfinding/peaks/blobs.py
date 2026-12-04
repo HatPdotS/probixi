@@ -119,11 +119,16 @@ def label_connected_components(
 
     labels = torch.arange(K, dtype=torch.long, device=device)
     big = torch.full((), K, dtype=torch.long, device=device)
-    # torch.equal syncs with the host, so convergence is tested every 4th iteration
+    # min-label propagation with pointer jumping (labels[labels]): a label is
+    # always a node of its component no larger than its own, so the fixed point
+    # is each component's smallest node, as plain propagation reaches, in a few
+    # rounds instead of one per pixel of a blob's diameter. torch.equal syncs
+    # with the host, so convergence is tested every 4th round.
     check_every = 4
     for it in range(max_iters):
         gathered = torch.where(nbr_valid, labels[nbr_c], big)
         cand = torch.minimum(labels, gathered.amin(dim=1))
+        cand = cand[cand]
         converged = it % check_every == check_every - 1 and torch.equal(cand, labels)
         labels = cand
         if converged:
