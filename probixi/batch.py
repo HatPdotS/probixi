@@ -49,6 +49,9 @@ REFERENCE_FRAMES = 64
 REFERENCE_TRIM = 0.05
 #: a frame below this fraction of the reference level is a blank shot
 BLANK_FRACTION = 0.1
+#: a frame below this fraction of the reference level (over the values read) saw
+#: no X-rays, no FEL pulse: a dark frame, on which the read variance is measured
+DARK_FRACTION = 1e-3
 #: frames decoded per GPU call
 DECODE_BATCH = 16
 
@@ -57,8 +60,9 @@ DECODE_BATCH = 16
 class BatchFit:
     """What :func:`fit_batch` used: frames folded in, blanks left out, seconds.
 
-    ``ceiling`` is the clip from the trimmed reference and ``blank`` the frames
-    left out; ``radial`` is the per-frame radial model's fit, when there is one.
+    ``ceiling`` is the clip from the trimmed reference, ``blank`` the frames
+    left out and ``dark`` those of them without X-rays; ``radial`` is the
+    per-frame radial model's fit, when there is one.
     """
 
     n_frames: int
@@ -69,6 +73,7 @@ class BatchFit:
     ceiling: Optional[torch.Tensor] = None
     blank: list = field(default_factory=list)
     radial: Optional[RadialFit] = None
+    dark: list = field(default_factory=list)
 
 
 def clean(
@@ -162,23 +167,35 @@ def fit_batch(
     noise.frame_fill = centre
     robust, noise.robust_update = noise.robust_update, False
     views = views or not isinstance(noise, FrameRadialNoise)
-    used, blank = 0, []
+    used, blank, dark = 0, [], []
     try:
         for s in range(0, n, DECODE_BATCH):
-            frames = clean(noise, source.decode(range(s, min(s + DECODE_BATCH, n))), dtype, centre).frames
+            cleaned = clean(noise, source.decode(range(s, min(s + DECODE_BATCH, n))), dtype, centre)
+            frames = cleaned.frames
             levels = _levels(frames, mask).tolist()
+            # the dark test over the values read: a missing value takes the reference level
+            n_read = _levels(cleaned.ok.to(frames.dtype), mask).clamp_min(1e-12)
+            dark_levels = (_levels(torch.where(cleaned.ok, frames, 0.0), mask) / n_read).tolist()
+            del cleaned
             clipped = torch.minimum(frames, ceiling) if views else frames
-            for j, (frame, lv) in enumerate(zip(clipped, levels)):
+            for j, (frame, lv, dl) in enumerate(zip(clipped, levels, dark_levels)):
                 if level_ref > 0 and lv < BLANK_FRACTION * level_ref:
                     blank.append(s + j)
+                    if dl < DARK_FRACTION * level_ref:
+                        dark.append(s + j)
                     continue
                 if views:
                     noise.update(frame.contiguous())
                 used += 1
     finally:
         noise.robust_update = robust
-    fit = BatchFit(n, used, len(blank), level_ref, 0.0, ceiling, blank)
+    fit = BatchFit(n, used, len(blank), level_ref, 0.0, ceiling, blank, dark=dark)
     if isinstance(noise, FrameRadialNoise):
+
+        def cleaned_frames(idx):
+            c = clean(noise, source.decode(idx), dtype, centre)
+            return c.frames, c.ok
+
         fit.radial = noise.fit_radial(
             lambda idx: clean(noise, source.decode(idx), dtype, centre).frames,
             n,
@@ -186,6 +203,7 @@ def fit_batch(
             centre,
             spread,
             skip=set(blank),
+            dark=noise.dark_variance(cleaned_frames, dark),
         )
     fit.seconds = time.perf_counter() - t0
     return fit
@@ -435,6 +453,7 @@ def run_batches(
                 file=image.path,
                 **counts,
                 blank=fit.n_blank,
+                dark=len(fit.dark),
                 level_cv=round(fit.radial.level_cv, 3) if fit.radial else None,
                 gain=round(fit.radial.gain, 3) if fit.radial else None,
                 n_hot=fit.radial.n_hot if fit.radial else None,

@@ -245,8 +245,8 @@ def test_integrate_reports_disk_pixels_and_model_background():
         n_bg=200.0,
         radii=(2.0, 4.0, 6.0),
     )
-    assert len(out) == 10
-    n_pix, bg_model, bg_model_var, n_total, n_masked = out[5:]
+    assert len(out) == 12
+    n_pix, bg_model, bg_model_var, n_total, n_masked = out[5:10]
     assert int(n_total[0]) == 13 and int(n_masked[0]) == 0
     # a radius-2 disk holds the 13 integer offsets with dr^2 + dc^2 <= 4
     assert int(n_pix[0]) == 13

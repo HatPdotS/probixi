@@ -196,3 +196,72 @@ def test_recalibrate_model_variance_refits_the_error_model(tmp_path):
         np.testing.assert_allclose(after, before, rtol=1e-9)
     finally:
         conn.close()
+
+
+def _null_db(path, *, share, k_read, k_photon, edge_factor=2.0, n=40_000, gain=2.0, seed=1):
+    """The reflections of _db with a model variance (90% photons), and spot-free
+    boxes whose ``excess`` scatters ``k_read`` times the read part and ``k_photon``
+    times the photon part of ``model_var`` (photon share uniform in ``share``),
+    ``edge_factor`` times more within 3-5 px of a free ss edge."""
+    conn, rows, v0, near = _db(path, n=2000, gain=gain)
+    conn.execute("UPDATE reflections SET model_var = background_model_var * 280.0 / n_pixels")
+    conn.execute("UPDATE reflections SET model_var_photon = 0.9 * model_var")
+    rng = np.random.default_rng(seed)
+    panel = np.where(rng.random(n) < 0.5, "a0", "a1").astype(object)
+    fs = rng.uniform(10.0, 89.0, n) + np.where(panel == "a1", 100.0, 0.0)
+    close = rng.random(n) < 1 / 3
+    d = rng.uniform(3.0, 5.0, n)
+    ss = np.where(close, np.where(rng.random(n) < 0.5, d, 99.0 - d), rng.uniform(10.0, 89.0, n))
+    a = rng.uniform(2e3, 6e3, n)
+    ap = a * rng.uniform(*share, n)
+    v = (k_read * (a - ap) + k_photon * ap) * np.where(close, edge_factor, 1.0)
+    boxes = dict(
+        frame_id=np.array([f"f{i % 40}" for i in range(n)], dtype=object),
+        fs=fs, ss=ss, panel=panel, n_pixels=np.full(n, 21), n_masked=np.zeros(n, dtype=np.int64),
+        background_model=a / gain, excess=rng.normal(0.0, np.sqrt(v)), model_var=a, model_var_photon=ap,
+    )
+    conn.register("boxes", boxes)
+    cols = ", ".join(boxes)
+    conn.execute(f"INSERT INTO null_boxes ({cols}) SELECT {cols} FROM boxes")
+    conn.unregister("boxes")
+    return conn, rows, near
+
+
+def test_calibrate_error_model_takes_read_and_photon_factors_from_the_null_boxes(tmp_path):
+    from probixi.io.errmodel import calibrate_error_model
+
+    conn, rows, near = _null_db(tmp_path / "run.duckdb", share=(0.2, 0.9), k_read=1.3, k_photon=0.9)
+    try:
+        rec = calibrate_error_model(conn)
+        assert rec["method"] == "null_boxes" and rec["factor_mode"] == "read_photon"
+        assert rec["k_read"] == pytest.approx(1.3, rel=0.08)
+        assert rec["k_photon"] == pytest.approx(0.9, rel=0.04)
+        assert rec["signal_gain"] == 2.0 and rec["err_b"] == pytest.approx(2.0 * rec["k_photon"], rel=1e-12)
+        edge = {(e, d): k for t, _, e, d, k in conn.execute(
+            "SELECT term, n_pixels, edge_kind, d_lo, factor FROM error_model_cells").fetchall() if t == "edge"}
+        assert edge["free_ss", 3.0] == pytest.approx(2.0, rel=0.08)
+        got = conn.execute("SELECT model_var, err_a, err_b FROM reflections ORDER BY rowid").fetchnumpy()
+        expect = (rec["k_read"] * 0.1 + rec["k_photon"] * 0.9) * got["model_var"]
+        expect = expect * np.where(near[: len(expect)], edge["free_ss", 3.0], 1.0)
+        np.testing.assert_allclose(got["err_a"], expect, rtol=1e-6)
+        assert set(got["err_b"]) == {rec["err_b"]}
+        held = json.loads(rec["heldout"])
+        assert held["calibrated"]["all"]["robust_var"] == pytest.approx(1.0, abs=0.05)
+        assert held["calibrated"]["free_ss"]["robust_var"] == pytest.approx(1.0, abs=0.08)
+        assert held["model"]["free_ss"]["robust_var"] > 1.5
+    finally:
+        conn.close()
+
+
+def test_calibrate_error_model_takes_one_factor_when_the_photon_share_barely_varies(tmp_path):
+    from probixi.io.errmodel import calibrate_error_model
+
+    conn, *_ = _null_db(tmp_path / "run.duckdb", share=(0.95, 0.99), k_read=1.2, k_photon=1.2, edge_factor=1.0)
+    try:
+        rec = calibrate_error_model(conn)
+        assert rec["factor_mode"] == "one" and rec["k_read"] == rec["k_photon"]
+        assert rec["k_photon"] == pytest.approx(1.2, rel=0.03)
+        share = json.loads(rec["photon_share"])
+        assert 0.95 < share["q05"] < share["q95"] < 0.99
+    finally:
+        conn.close()

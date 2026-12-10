@@ -26,7 +26,17 @@ every frame of a file:
   level. Only Bragg values are left out, recognised by spatial coherence: a pixel
   and its neighbours high together, with a 1 px margin. A pixel's own isolated
   excursions stay in its variance. ``G`` (ADU per photon) is the photon-transfer
-  slope across pixels and ``r`` the rest;
+  slope across pixels;
+- ``r``, the read variance, from the file's dark frames (shots without X-rays,
+  :meth:`FrameRadialNoise.dark_variance`) when it has them: each pixel's own,
+  moderated toward its panel's median, and ``G`` the slope through it (weighted
+  least squares). Bright frames cannot give it: there it is a few hundredths of
+  the photon term, below the sampling noise of ``v``. A file without dark frames
+  keeps each pixel's intercept ``v - G mean``, clamped at 0, ``G`` through the
+  binned medians: on bright frames it also holds what the photon term misses of
+  the pixel's variance, but it is that sampling noise (0 for most pixels), so a
+  frame far below the batch's level, a shot without X-rays above all, has almost
+  no variance;
 - hot pixels: a pixel that still exceeds ``HOT_K`` on its own in ``HOT_COUNT`` or
   more frames of the file is left out for the file;
 - the noise distribution: Gaussian z overstates low counts (2 photons on a 0.1
@@ -64,7 +74,7 @@ from ...steps.fit_pass import Params as FitPassParams
 from .model import NoiseModel
 from .scale import FrameScale
 
-__all__ = ["FrameRadialNoise", "RadialFit", "RadialScale", "deviance_z"]
+__all__ = ["DarkFit", "FrameRadialNoise", "RadialFit", "RadialScale", "deviance_z"]
 
 #: clip a pixel above mean + CLIP_K sigma + CLIP_PHOTONS photons as Bragg signal
 CLIP_K = 5.0
@@ -100,6 +110,11 @@ S_MIN = 0.05
 #: residuals are clipped at this many sigma for the neighbour correlations, so a
 #: few wild pixels cannot decide them
 RHO_CLIP = 4.0
+#: the read variance needs DARK_MIN dark frames; a dark value more than DARK_CLIP
+#: sigma from its pixel's dark mean (a stray photon, an unflagged glitch) is left
+#: out; the panel's median weighs as DARK_PRIOR dark frames of the pixel's own (a
+#: variance from 30 frames is uncertain by 26%, about the spread across pixels)
+DARK_MIN, DARK_CLIP, DARK_PRIOR = 8, 6.0, 30.0
 
 _RING3 = torch.ones(1, 1, 3, 3)
 _RING3[0, 0, 1, 1] = 0.0
@@ -166,6 +181,22 @@ class RadialFit:
     local_weight_above_half: float
     rho: dict
     sharing_factor: float
+    n_dark: int = 0
+
+
+@dataclass
+class DarkFit:
+    """The read variance from a file's dark frames (:meth:`FrameRadialNoise.dark_variance`).
+
+    ``read`` is each pixel's moderated variance ``(P,)``, ``n_frames`` the dark
+    frames, ``median`` the median over valid pixels and ``pixel_weight_median``
+    the median weight of a pixel's own frames against its panel's median.
+    """
+
+    read: Tensor
+    n_frames: int
+    median: float
+    pixel_weight_median: float
 
 
 class RadialScale:
@@ -272,6 +303,79 @@ class FrameRadialNoise(NoiseModel):
     # -- batch level -----------------------------------------------------------
 
     @torch.no_grad()
+    def dark_variance(
+        self,
+        frames: Callable[[list], tuple[Tensor, Tensor]],
+        dark: list,
+        batch: int = 16,
+    ) -> Optional[DarkFit]:
+        """Each pixel's read variance from the file's dark frames (shots without X-rays).
+
+        A dark frame holds the detector's noise alone. A pixel's variance over the
+        dark frames is taken twice, the second time without its values beyond
+        ``DARK_CLIP`` sigma of the first pass's mean (stray photons, glitches),
+        and is moderated toward the median ``m`` of its panel's pixels:
+        ``(DARK_PRIOR m + df v) / (DARK_PRIOR + df)`` with ``df`` its dark values
+        less one. Many dark frames give each pixel its own variance (a noisy
+        pixel keeps its noise), a few give the panel's.
+
+        Parameters
+        ----------
+        frames : callable
+            ``frames(indices)`` -> the frames ``(n, H, W)`` and the mask of the
+            values that were read (False: missing, filled in).
+        dark : list of int
+            The dark frames.
+
+        Returns
+        -------
+        DarkFit or None
+            ``None`` with fewer than ``DARK_MIN`` dark frames.
+        """
+        if len(dark) < DARK_MIN:
+            return None
+        valid = self.valid_mask.flatten()
+        f64 = torch.float64
+
+        def moments(centre=None, limit=None):
+            n = torch.zeros(valid.shape, dtype=f64, device=valid.device)
+            sx, sxx = torch.zeros_like(n), torch.zeros_like(n)
+            for lo in range(0, len(dark), batch):
+                x, ok = frames(dark[lo : lo + batch])
+                x = x.flatten(1).to(f64)
+                ok = ok.flatten(1) & valid
+                if centre is not None:
+                    ok &= (x - centre).abs() <= limit
+                x = torch.where(ok, x, 0.0)
+                n += ok.sum(0)
+                sx += x.sum(0)
+                sxx += (x * x).sum(0)
+            mean = sx / n.clamp_min(1.0)
+            var = ((sxx - n * mean * mean) / (n - 1.0).clamp_min(1.0)).clamp_min(0.0)
+            return n, mean, var
+
+        _, mean, var = moments()
+        # the margin keeps a pixel whose dark values are all equal (var 0)
+        n, _, var = moments(mean, DARK_CLIP * var.sqrt() + 1e-6 * (1.0 + mean.abs()))
+        df = (n - 1.0).clamp_min(0.0)
+        live = valid & (df >= 1.0)
+        pid = self.panel.panel_map.flatten().long()
+        typical = float(var[live].median()) if bool(live.any()) else 0.0
+        m = torch.full_like(var, typical)
+        for k in pid[live].unique().tolist():
+            if k < 0:
+                continue
+            m[pid == k] = var[live & (pid == k)].median()
+        weight = df / (df + DARK_PRIOR)
+        read = torch.where(valid, weight * var + (1.0 - weight) * m, m)
+        return DarkFit(
+            read,
+            len(dark),
+            float(read[valid].median()) if bool(valid.any()) else 0.0,
+            float(weight[live].median()) if bool(live.any()) else 0.0,
+        )
+
+    @torch.no_grad()
     def fit_radial(
         self,
         frames: Callable[[int, int], Tensor],
@@ -283,6 +387,7 @@ class FrameRadialNoise(NoiseModel):
         gain: Optional[float] = None,
         batch: int = 16,
         steps: int = FIT_STEPS,
+        dark: Optional[DarkFit] = None,
     ) -> RadialFit:
         """Fit the batch on every frame of one file: seed, then Newton steps.
 
@@ -290,8 +395,8 @@ class FrameRadialNoise(NoiseModel):
         ring mean, the variance from a photon-transfer line through ``centre``.
         Each step is one pass over the file: per batch of frames, every frame's
         ring profile is refined and the per-pixel sums added (the step
-        ``fit_pass``), and the sums give a Fisher step for
-        ``s`` and the second moment for ``r`` and ``G``. The last step also finds
+        ``fit_pass``), and the sums give a Fisher step for ``s`` and the second
+        moment for ``G`` (and ``r`` without dark frames). The last step also finds
         hot pixels, the local weight and the neighbour correlations.
 
         Parameters
@@ -308,6 +413,9 @@ class FrameRadialNoise(NoiseModel):
             Fixed ADU per photon; fitted by the photon-transfer line when None.
         steps : int
             Passes over the file (Newton steps for ``s``).
+        dark : DarkFit, optional
+            The read variance from the file's dark frames (:meth:`dark_variance`);
+            without it, each pixel's intercept ``v - G mean`` (clamped at 0).
         """
         skip = skip or set()
         shape = self.valid_mask.shape
@@ -346,7 +454,8 @@ class FrameRadialNoise(NoiseModel):
         v0 = spread.flatten().to(f64) ** 2
         seed = valid & (c > 0) & (v0 > 0)
         g = self._photon_transfer(c[seed], v0[seed]) if gain is None else float(gain)
-        read = (v0 - g * c).clamp_min(0.0)
+        dark_read = None if dark is None else dark.read.to(device=dev, dtype=f64)
+        read = (v0 - g * c).clamp_min(0.0) if dark_read is None else dark_read
         ring_pixels = ring_pixels_of(valid & (s > 0))
         if getattr(self, "_reference_profile", None) is None:
             self._reference_profile = cring.clone()
@@ -400,8 +509,13 @@ class FrameRadialNoise(NoiseModel):
             v = S["ee"] / n
             level = S["mu"] / n
             live = valid & ~hot & (S["w"] >= max(2, n_use // 2)) & (s > S_MIN) & (v > 0)
-            g = self._photon_transfer(level[live], v[live]) if gain is None else gain
-            read = (v - g * level).clamp_min(0.0)
+            if dark_read is None:
+                g = self._photon_transfer(level[live], v[live]) if gain is None else gain
+                read = (v - g * level).clamp_min(0.0)
+            else:
+                read = dark_read
+                if gain is None:
+                    g = self._gain_through(level[live], v[live], read[live], p["gain"])
             ring_pixels = ring_pixels_of(live)
             ring_info = torch.zeros(n_bins, dtype=f64, device=dev).index_add_(
                 0, bins, (s * s) * live.to(f64)
@@ -463,6 +577,7 @@ class FrameRadialNoise(NoiseModel):
             float((p["weight"][ok] > 0.5).to(f64).mean()),
             {f"{dy},{dx}": round(r, 4) for (dy, dx), r in corr.items()},
             kappa_inf,
+            0 if dark is None else dark.n_frames,
         )
 
     @staticmethod
@@ -529,6 +644,23 @@ class FrameRadialNoise(NoiseModel):
                 if b > 1e-6:
                     return b
         return float((var / level.clamp_min(1e-12)).median().clamp_min(1e-6))
+
+    @staticmethod
+    def _gain_through(level: Tensor, var: Tensor, read: Tensor, g0: float, iters: int = 4) -> float:
+        # G of var = read + G level over pixels, the read variance known per pixel:
+        # weighted least squares with weights 1 / (read + G level)^2 (a variance
+        # estimate's own variance scales with its square), iterated from G = g0
+        level, var, read = level.double(), var.double(), read.double()
+        g = float(g0)
+        for _ in range(iters):
+            w = 1.0 / (read + g * level).clamp_min(1e-12) ** 2
+            den = float((w * level * level).sum())
+            if den <= 0:
+                break
+            g = float((w * level * (var - read)).sum()) / den
+        if not g > 1e-6:
+            return FrameRadialNoise._photon_transfer(level, var - read)
+        return g
 
     # -- frame level -----------------------------------------------------------
 

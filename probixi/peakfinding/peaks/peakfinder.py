@@ -345,6 +345,11 @@ class PeakFinder:
         self._mf_den: Optional[Tensor] = None
         self._annulus_count: Optional[Tensor] = None
 
+    def variance_scale(self) -> float:
+        """Factor the finder's variance maps (``var_eff``) carry beyond the noise
+        model's variance: ``var_scale**2`` under the ``calibrated`` combination."""
+        return float(self.noise.var_scale) ** 2 if self.combination == "calibrated" else 1.0
+
     def background_annulus_pixels(self) -> float:
         """Nominal pixel count of the local annulus."""
         outer = 2 * self.local_outer_radius + 1

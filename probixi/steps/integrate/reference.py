@@ -3,7 +3,7 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from ...indexer.integrate import MIN_ANNULUS_PIXELS, _stamp_offsets
+from ...indexer.integrate import _stamp_offsets, model_background_variance, sum_variance
 from .._ragged import Ragged
 from . import Out, Params
 
@@ -17,6 +17,9 @@ def integrate(
     mean: Tensor,
     valid: Tensor,
     params: Params = Params(),
+    read: Tensor | None = None,
+    local_coef: Tensor | None = None,
+    local_mask: Tensor | None = None,
 ) -> Out:
     # integrate_rings for every crystal at once: the same arithmetic per reflection
     pos = positions.values
@@ -26,7 +29,7 @@ def integrate(
     if N == 0:
         e = raw.new_empty(0)
         i = torch.empty(0, dtype=torch.long, device=dev)
-        return Out(e, e, e, e, i, e, e, i, i)
+        return Out(e, e, e, e, i, e, e, i, i, e, e)
     C = positions.offsets.numel() - 1
     counts = positions.offsets.diff()
     crystal = torch.repeat_interleave(torch.arange(C, device=dev), counts, output_size=N)
@@ -46,7 +49,6 @@ def integrate(
     nb = bgmask.sum(1)
     background = torch.where(bgmask, pixels, 0).sum(1) / nb.clamp_min(1)
     net = pixels - background[:, None]
-    bgvariance = torch.where(bgmask, net**2, 0).sum(1) / (nb - 1).clamp_min(1)
     disk = (radius <= r_disk**2).expand_as(ok)
     use = ok & disk
     # a pixel inside several disks of one crystal counts for its nearest centre only
@@ -65,19 +67,25 @@ def integrate(
     use = wins & (owner[inverse] == lid)
     n = use.sum(1)
     intensity = torch.where(use, net, 0).sum(1)
-    adu = params.adu_per_photon
-    totalvar = n * bgvariance * (1 + n / nb.clamp_min(1)) + intensity.clamp_min(0) * adu
+    pixel_var = var.reshape(-1)[flat]
+    # the noise model's variance of the disk sum less n/nb times the annulus sum
+    weights = use.to(dt) - torch.where(nb > 0, n / nb.clamp_min(1), 0.0).to(dt)[:, None] * bgmask.to(dt)
+    totalvar = sum_variance(weights, pixel_var / float(params.var_scale2), int(params.extent), params.rho)
+    totalvar = totalvar + intensity.clamp_min(0) * params.adu_per_photon
     sigma = totalvar.clamp_min(1e-12).sqrt()
-    model_var_sum = torch.where(use, var.reshape(-1)[flat], torch.zeros_like(pixels)).sum(1)
-    n_bg = float(params.n_bg)
-    model_var = model_var_sum * (1.0 + n / n_bg) if n_bg > 0 else model_var_sum
-    fallback = (model_var + intensity.clamp_min(0) * adu).clamp_min(1e-12).sqrt()
-    sigma = torch.where(nb >= MIN_ANNULUS_PIXELS, sigma, fallback)
     sigma = torch.where(n > 0, sigma, torch.zeros_like(sigma))
+    model_var_sum = torch.where(use, pixel_var, torch.zeros_like(pixels)).sum(1)
+    n_bg = float(params.n_bg)
     peak = torch.where(use, net, float("-inf")).amax(1)
     peak = torch.where(torch.isfinite(peak), peak, 0)
     bg_model = torch.where(use, mean.reshape(-1)[flat], torch.zeros_like(pixels)).sum(1)
     bg_model_var = model_var_sum * n / n_bg if n_bg > 0 else torch.zeros_like(model_var_sum)
     n_total = disk.sum(1)
     n_masked = (disk & ~ok).sum(1)
-    return Out(intensity, sigma, peak, background, n, bg_model, bg_model_var, n_total, n_masked)
+    model_var, model_var_photon = model_background_variance(
+        use, center, fid, int(params.extent), int(params.disk_extent or params.extent), var,
+        float(params.var_scale2), params.rho, read, local_coef, local_mask, tuple(params.local_radii),
+    )
+    return Out(
+        intensity, sigma, peak, background, n, bg_model, bg_model_var, n_total, n_masked, model_var, model_var_photon
+    )

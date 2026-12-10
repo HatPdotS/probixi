@@ -445,6 +445,41 @@ def test_db_records_integration_recipe_and_model_background(
         conn.close()
 
 
+def test_db_writes_model_var_and_the_frames_null_boxes(geometry_dict, cell, tmp_path):
+    out = tmp_path / "out.duckdb"
+    result = _make_index_result(cell)
+    result.predicted_hkl = torch.tensor([[1, 0, 0], [0, 1, -1]], dtype=torch.long)
+    result.predicted_positions = torch.tensor([[40.0, 55.0], [70.0, 30.0]])
+    for name, v in (("intensities", [1200.0, 800.0]), ("sigmas", [35.0, 28.0]), ("peak", [300.0, 200.0]),
+                    ("background", [2.5, 2.25]), ("bg_model", [22.5, 18.0]), ("bg_model_var", [0.81, 0.64]),
+                    ("model_var", [41.0, 33.0]), ("model_var_photon", [40.0, 32.5])):
+        setattr(result, "predicted_" + name, torch.tensor(v))
+    result.predicted_n_pixels = torch.tensor([9.0, 8.0])
+    result.null_boxes = dict(
+        positions=torch.tensor([[10.0, 12.0], [80.0, 90.0], [50.0, 5.0]]),
+        excess=torch.tensor([-3.0, 4.5, 0.25]), model_var=torch.tensor([40.0, 41.0, 39.0]),
+        model_var_photon=torch.tensor([39.0, 40.0, 38.0]), background_model=torch.tensor([20.0, 21.0, 19.0]),
+        n_pixels=torch.tensor([9, 9, 7]), n_masked=torch.tensor([0, 0, 2]),
+    )
+    with DuckDBOffloader(out, geometry=geometry_dict, cell=cell) as off:
+        off.write(result)
+    conn = duckdb.connect(str(out), read_only=True)
+    try:
+        rows = conn.execute("SELECT model_var, model_var_photon FROM reflections ORDER BY h DESC").fetchall()
+        assert rows == [(41.0, 40.0), (33.0, 32.5)]
+        boxes = conn.execute(
+            "SELECT fs, ss, n_pixels, n_masked, background_model, excess, model_var, model_var_photon, "
+            "frame_id = (SELECT frame_id FROM frames) FROM null_boxes ORDER BY excess"
+        ).fetchall()
+        assert boxes == [
+            (12.0, 10.0, 9, 0, 20.0, -3.0, 40.0, 39.0, True),
+            (5.0, 50.0, 7, 2, 19.0, 0.25, 39.0, 38.0, True),
+            (90.0, 80.0, 9, 0, 21.0, 4.5, 41.0, 40.0, True),
+        ]
+    finally:
+        conn.close()
+
+
 def test_db_reflections_without_prediction_leave_model_columns_null(
     geometry_dict, cell, tmp_path
 ):
@@ -966,7 +1001,8 @@ def test_grouped_device_copies_give_the_per_column_arrays(cell, monkeypatch):
     n = 6
     r.predicted_hkl = torch.randint(-9, 9, (n, 3), generator=g)
     r.predicted_positions = torch.rand(n, 2, generator=g) * 100
-    for name in ("intensities", "sigmas", "peak", "background", "bg_model", "bg_model_var"):
+    for name in ("intensities", "sigmas", "peak", "background", "bg_model", "bg_model_var", "model_var",
+                 "model_var_photon"):
         setattr(r, "predicted_" + name, torch.randn(n, generator=g))
     r.predicted_sigmas[2] = float("nan")  # dropped from the block
     for name in ("n_pixels", "n_pixels_total", "n_masked", "n_overlap"):

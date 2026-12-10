@@ -423,7 +423,8 @@ class Probixi:
     def integration_recipe(self) -> Optional[dict]:
         """Integration settings written to the database's ``integration`` table.
 
-        ``radii`` (disk, annulus_in, annulus_out) in pixels, ``adu_per_photon``,
+        ``radii`` (disk, annulus_in, annulus_out) in pixels, ``adu_per_photon``
+        (the variance per unit of signal integration charges a reflection),
         the local-background ``bg_annulus_pixels``, and the ``aperture`` rule, as
         applied after :meth:`calibrate`. ``shell_radii`` holds the per-shell disk
         radii, or None before profile stacking and under
@@ -434,7 +435,7 @@ class Probixi:
             return None
         return dict(
             radii=tuple(float(r) for r in self.indexer._radii()),
-            adu_per_photon=self.indexer._adu_per_photon(),
+            adu_per_photon=self.indexer._signal_gain(),
             bg_annulus_pixels=self.indexer._bg_annulus_pixels,
             aperture=self.indexer._aperture(),
             shell_radii=(
@@ -1232,6 +1233,7 @@ class Probixi:
             self.indexer._measured_gain = self.noise.gain
         if self.indexer is not None:
             self.indexer._bg_annulus_pixels = self.finder.background_annulus_pixels()
+        self._sync_integration_noise()
         if self.indexer is not None:
             self.indexer._measured_radii = self._learn_integration_radii(seed_indices)
         self._beamstop_qmin = self._infer_beamstop_qmin(seed)
@@ -1401,6 +1403,31 @@ class Probixi:
             extract_group = 1 if update_noise else EXTRACT_GROUP
         return self.finder.peak_stream(chain([first], gen), start_index=start_index, group=extract_group)
 
+    def _sync_integration_noise(self) -> None:
+        """Give the indexer the noise terms of integration: the factor the finder's
+        variance maps carry beyond the model's variance, divided out of a sum over
+        many pixels, the model's neighbour correlations ``((dy, dx), r)``, and for
+        the batched frame model its read variance and local term."""
+        if self.indexer is None or self._noise is None or self._finder is None:
+            return
+        self.indexer._var_scale2 = self._finder.variance_scale()
+        radial = getattr(self._noise, "_radial", None) or {}
+        rho = radial.get("rho") or {}
+        self.indexer._pixel_rho = tuple(sorted((tuple(k), float(v)) for k, v in rho.items()))
+        # the model background's terms for each reflection's model_var: the read
+        # variance and the frame model's local term (w l over its local annulus)
+        if radial.get("weight") is not None and radial.get("read") is not None:
+            from .indexer.integrate import local_coefficient
+            from .peakfinding.noise.radial_frame import LOCAL_INNER, LOCAL_OUTER
+
+            mask = self._noise.valid_mask
+            self.indexer._read_map = radial["read"].reshape(mask.shape)
+            self.indexer._local_coef = local_coefficient(radial["weight"].reshape(mask.shape), mask, LOCAL_INNER, LOCAL_OUTER)
+            self.indexer._local_mask = mask.clone()
+            self.indexer._local_radii = (LOCAL_INNER, LOCAL_OUTER)
+        else:
+            self.indexer._read_map = self.indexer._local_coef = self.indexer._local_mask = None
+
     def index_stream(
         self,
         frames: Iterable[Tensor],
@@ -1475,6 +1502,8 @@ class Probixi:
                 "peak_stream)"
             )
         indexer = self.indexer
+        # the noise model as it is now (a batch refits it per file) for integration
+        self._sync_integration_noise()
         if recalibrate_every is not None:
             if recalibrate_every < 0:
                 raise ValueError("recalibrate_every must be nonnegative")
