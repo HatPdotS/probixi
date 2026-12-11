@@ -118,9 +118,9 @@ About 16 host syncs per crystal across `_integrate_result`.
 
 | step | where | inputs | outputs | have | need |
 |---|---|---|---|---|---|
-| `error_model_features` | `io/errmodel.py` (SQL) | per reflection: intensity, n_pixels, background, background_model, background_model_var, n_bg; panel geometry | y, v0 = background_model_var · n_bg / n_pixels, edge kind and band | SQL over the database after the run | a pure device step at integration |
-| `fit_error_model` | `errmodel._fit`, `_factors`, `_score`; `db.fit_model_var_scale` | a 2M-row sample of (y, v0, n_pix, kind, band), frame halves | pooled, per-disk and per-edge factors; held-out check | pure NumPy, run-level | reference only (once per run) |
-| `apply_error_model` | `errmodel` (SQL UPDATE) | v0 (R,), factors, gain | err_a (R,), err_b (R,) | SQL in place | elementwise step |
+| `error_model_features` | `io/errmodel.py` (SQL) | per spot-free box: excess, model_var, model_var_photon, n_masked | y, a, ap of the whole boxes | SQL over the database after the run | written at integration already |
+| `fit_error_model` | `errmodel._fit_ratio`, `_fit_photon_ratio`, `_score`; `db.fit_model_var_scale` | the whole boxes' (y, a, ap) | `ratio_a`, `ratio_b`, the choice between the model's and the empirical term, the scatter check | pure NumPy, run-level | reference only (once per run) |
+| `apply_error_model` | `errmodel` (SQL UPDATE) | model_var (R,), the factor on A, B | err_a (R,), err_b (R,) | SQL in place | elementwise step |
 
 ## I. After the run
 

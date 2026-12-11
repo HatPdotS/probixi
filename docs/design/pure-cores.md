@@ -97,7 +97,7 @@ All of these run over every crystal of the batch at once, not once per crystal.
 | nvCOMP `Decoder.decode` (growing scratch buffers, status check inside) | `decode(packed, table, shuffle, params, workspace) → frames, status (B,), checksum_ok (B,)` | the codec plan (cached: constant), the workspace, raising on a bad status | 2 per batch → 1 |
 | `cbf.decode` (raises inside) | `cbf_decode(stage, lens, count) → frames, count (F,), error (F,)` | raising on errors | 2 per batch → 1 |
 | `DuckDBOffloader.write`, stream writer (about 11 copies per crystal; resolution and panel recomputed on the host) | none: the rows are the cores' tables | one device-to-host copy of the batch's tables, then vectorised row building (NumPy or Arrow) and append | ~11 per crystal → 1 per batch |
-| B `calibrate_error_model` (SQL) | `error_model_features(reflections, n_bg, panel geometry) → y, v0, edge kind, band (R,)` at integration; `apply_error_model(v0, factors, gain) → err_a, err_b` | the run-level fit (`_fit`, `_factors`: NumPy, once per run) and the database update | per run, unchanged |
+| B `calibrate_error_model` (SQL) | `model_var` per reflection and spot-free box at integration; `apply_error_model(model_var, factor, B) → err_a, err_b` | the run-level comparison with the boxes (`_fit_ratio`, `_fit_photon_ratio`: NumPy, once per run) and the database update | per run, unchanged |
 
 ## Sync budget per batch after the split
 

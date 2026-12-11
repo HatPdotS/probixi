@@ -154,7 +154,6 @@ All in `indexer/candidates.py`, on padded (F, K) tensors, with no sync.
 | function (today) | inputs | outputs | note |
 |---|---|---|---|
 | `FrameRadialNoise._frame_models` → `frame_background` | frames (B, Px) f32. From the `FileModel`: s, read, weight, cap (Px,); gain; ring index (Px,) i64; good (n_bins,) bool, ring_info, reference profile (n_bins,). valid (H, W) bool. Constants: 1 Fisher step, Huber 4, clip 5σ, local annulus 4–9 px | mean, var (B, Px); profile (B, n_bins); level, sigma (B,) | reads `_radial`, `valid_mask`, `_reference_profile` off the model today. The 10 ms/frame hot path |
-| `errmodel._fit` | per reference reflection: y, v0 (R,) f64; n_pixels (R,) i64; edge kind (R,) str; band (R,) i64 | pooled factor; per-disk-size and per-(kind, band) factors with counts | NumPy, once per run; needs ≥ 1000 per cell |
-| `errmodel._factors` | the fit; n_pixels, kind, band (R,) | factor (R,) | |
-| apply (SQL `UPDATE` today) | v0 = background_model_var · n_bg / n_pixels (R,); factor (R,); gain | err_a = v0 · factor, err_b = gain (R,) | elementwise |
-| `errmodel._score` | y, background, var (R,); gain | robust variance, tail ratios | held-out check |
+| `errmodel._fit_ratio`, `_fit_photon_ratio` | per whole spot-free box: excess, model_var, model_var_photon (K,) f64 | `ratio_a`, `ratio_b`: the empirical over the noise model's A and B | NumPy, once per run; needs ≥ 1000 boxes |
+| apply (SQL `UPDATE` today) | model_var (R,); the factor on A (1, or `ratio_a` past the tolerance); B | err_a = model_var · factor, err_b = B (R,) | elementwise |
+| `errmodel._score` | y, background, var (R,); gain | robust variance, tail ratios | the check on reflections past their limit |
